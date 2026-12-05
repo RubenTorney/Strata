@@ -42,4 +42,11 @@ void native_ple_postops_batch(float* key, float* hidden, const float* value, flo
 void native_ple_postops_batch_snap(float* key, float* hidden, const float* value, float* history, const PleWeights& w,
                                    float* query_norm, float* gated, float* gate, int T, float* snap, void* stream);
 
+/// Tree-verify variant of native_ple_postops_batch_snap: ple_tap [T][3] maps dilated taps (k=0,1,2 -> -9,-6,-3)
+/// along each node's ancestor path (<0 reads history[9+p], >=0 reads normalized[p]); ple_snap [T][9] builds each
+/// node's post-token history snapshot along its path without mutating `history` in place (commit copies snap[a]).
+void native_ple_postops_batch_snap_tree(float* key, float* hidden, const float* value, float* history, const PleWeights& w,
+                                        float* query_norm, float* gated, float* gate, int T, float* snap,
+                                        const int8_t* ple_tap, const int8_t* ple_snap, void* stream);
+
 } // namespace strata::kernels

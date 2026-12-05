@@ -1644,9 +1644,78 @@ __global__ void select_kernel(const float* __restrict__ hp, const float* __restr
             for (int j = 0; j < kDf2TopK; ++j) z += __expf(sc[j] - bv);
             out_tok[i] = tok[i * kDf2TopK + bj];
             out_prob[i] = 1.0f / z;
+            if (i == 0) {
+                int used[4] = {-1, -1, -1, -1};
+                for (int r = 0; r < 4; ++r) {
+                    int mj = -1;
+                    float mv = -1e30f;
+                    for (int j = 0; j < kDf2TopK; ++j) {
+                        bool skip = false;
+                        for (int u = 0; u < r; ++u) if (used[u] == j) skip = true;
+                        if (!skip && sc[j] > mv) { mv = sc[j]; mj = j; }
+                    }
+                    used[r] = mj;
+                    out_tok[8 + r] = mj >= 0 ? tok[mj] : -1;
+                    out_prob[8 + r] = mj >= 0 ? (__expf(mv - bv) / z) : 0.0f;
+                }
+                for (int r = 12; r < 16; ++r) { out_tok[r] = -1; out_prob[r] = 0.0f; }
+            } else if (i == 1) {
+                int bj2 = -1;
+                float bv2 = -1e30f;
+                for (int j = 0; j < kDf2TopK; ++j)
+                    if (j != bj && sc[j] > bv2) { bv2 = sc[j]; bj2 = j; }
+                out_tok[14] = bj2 >= 0 ? tok[i * kDf2TopK + bj2] : -1;
+                out_prob[14] = bj2 >= 0 ? (__expf(bv2 - bv) / z) : 0.0f;
+            }
             prev = out_tok[i];
         }
         __syncthreads();
+        if (i == 1 || i == 2) {
+            const int n_probes = (i == 1) ? 2 : 1;
+            const int src_slot[2] = { i == 1 ? 9 : 12, 10 };
+            const int dst_slot[2] = { i == 1 ? 12 : 15, 13 };
+            for (int pr = 0; pr < n_probes; ++pr) {
+                const int ptok = out_tok[src_slot[pr]];
+                if (ptok >= 0) {
+                    if (Q4) vp[tid] = q4row_at(reinterpret_cast<const uint8_t*>(pred_cb) + (size_t) ptok * (rank / 32 * 18), tid) * hp[(size_t) i * rank + tid];
+                    else vp[tid] = bf16f(pred_cb[(size_t) ptok * rank + tid]) * hp[(size_t) i * rank + tid];
+                }
+                __syncthreads();
+                if (ptok >= 0) {
+                    for (int j = w * 2; j < w * 2 + 2; ++j) {
+                        const int t = tok[i * kDf2TopK + j];
+                        float acc = 0.0f;
+                        if (Q4) {
+                            const uint8_t* row = reinterpret_cast<const uint8_t*>(succ_cb) + (size_t) t * (rank / 32 * 18);
+#pragma unroll
+                            for (int e = 0; e < 8; ++e) acc = fmaf(q4row_at(row, lane * 8 + e), vp[lane * 8 + e], acc);
+                        } else {
+                            const uint4 raw = *reinterpret_cast<const uint4*>(succ_cb + (size_t) t * rank + lane * 8);
+                            const uint32_t u[4] = {raw.x, raw.y, raw.z, raw.w};
+#pragma unroll
+                            for (int e = 0; e < 4; ++e) {
+                                acc = fmaf(__uint_as_float(u[e] << 16), vp[lane * 8 + e * 2], acc);
+                                acc = fmaf(__uint_as_float(u[e] & 0xffff0000u), vp[lane * 8 + e * 2 + 1], acc);
+                            }
+                        }
+                        acc = df2_wave_sum(acc);
+                        if (lane == 0) sc[j] = unary[i * kDf2TopK + j] + acc;
+                    }
+                }
+                __syncthreads();
+                if (tid == 0 && ptok >= 0) {
+                    int bj = 0;
+                    float bv = sc[0];
+                    for (int j = 1; j < kDf2TopK; ++j)
+                        if (sc[j] > bv) { bv = sc[j]; bj = j; }
+                    float z = 0.0f;
+                    for (int j = 0; j < kDf2TopK; ++j) z += __expf(sc[j] - bv);
+                    out_tok[dst_slot[pr]] = tok[i * kDf2TopK + bj];
+                    out_prob[dst_slot[pr]] = 1.0f / z;
+                }
+                __syncthreads();
+            }
+        }
     }
 }
 

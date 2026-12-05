@@ -21,6 +21,9 @@
 #if !defined(__HIPCC__) && defined(STRATA_CUBLASLT_MXFP8)
 #include "gemm_mxfp8.cuh"
 #endif
+#if !defined(__HIPCC__)
+#include "gemm_q8_i8_sm86.cuh"
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -1582,6 +1585,56 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
         }
         if (dctx.used_scratch && dctx.side_free)
             (void) cudaEventRecord((cudaEvent_t) dctx.side_free, (cudaStream_t) stream_);
+    }
+#endif
+#if !defined(__HIPCC__)
+    if (const int q8m = strata::prefill::q8_tc::mode();
+        q8m > 0 && beta == 0.0f && (ldx == 0 || ldx == K) && T >= 128) {
+        if (side_scratch_) (void) cudaStreamWaitEvent((cudaStream_t) stream_, (cudaEvent_t) side_ready_[0], 0);
+        const int64_t ldy_eff = ldy > 0 ? ldy : N;
+        bool handled = false;
+        if (q8m == 1 && ggml_type == 8) {
+            handled = strata::prefill::q8_tc::run_cublas_i8(
+                (cublasHandle_t) handle_, X, W_blocks, Y, T, N, K, ldy_eff,
+                scratch_, scratch_elems_, (cudaStream_t) stream_);
+        } else if (q8m == 2 && N * K <= scratch_elems_) {
+            strata::kernels::dequant_f16(ggml_type, W_blocks, 0, N, K, scratch_, stream_);
+            handled = strata::prefill::q8_tc::run_cublas_f16_16f(
+                (cublasHandle_t) handle_, X, scratch_, Y, T, N, K, ldy_eff, (cudaStream_t) stream_);
+        } else if (q8m == 6) {
+            if (ggml_type == 8 && N >= 512 && K >= 512) {
+                handled = strata::prefill::q8_tc::run_fused_i8_imma<false, false>(
+                    X, W_blocks, Y, T, N, K, ldy_eff, scratch_, scratch_elems_, (cudaStream_t) stream_);
+            } else if (N * K <= scratch_elems_) {
+                strata::kernels::dequant_f16(ggml_type, W_blocks, 0, N, K, scratch_, stream_);
+                handled = strata::prefill::q8_tc::run_cublas_f16_16f(
+                    (cublasHandle_t) handle_, X, scratch_, Y, T, N, K, ldy_eff, (cudaStream_t) stream_);
+            }
+        } else if (q8m == 4) {
+            if (ggml_type == 8 && N >= 4096 && K >= 2048) {
+                handled = strata::prefill::q8_tc::run_cublas_i8(
+                    (cublasHandle_t) handle_, X, W_blocks, Y, T, N, K, ldy_eff,
+                    scratch_, scratch_elems_, (cudaStream_t) stream_);
+            } else if (N * K <= scratch_elems_) {
+                strata::kernels::dequant_f16(ggml_type, W_blocks, 0, N, K, scratch_, stream_);
+                handled = strata::prefill::q8_tc::run_cublas_f16_16f(
+                    (cublasHandle_t) handle_, X, scratch_, Y, T, N, K, ldy_eff, (cudaStream_t) stream_);
+            }
+        } else if (q8m == 5) {
+            if (ggml_type == 8 && N >= 2048 && K >= 2048) {
+                handled = strata::prefill::q8_tc::run_cublas_i8(
+                    (cublasHandle_t) handle_, X, W_blocks, Y, T, N, K, ldy_eff,
+                    scratch_, scratch_elems_, (cudaStream_t) stream_);
+            } else if (N * K <= scratch_elems_) {
+                strata::kernels::dequant_f16(ggml_type, W_blocks, 0, N, K, scratch_, stream_);
+                handled = strata::prefill::q8_tc::run_cublas_f16_16f(
+                    (cublasHandle_t) handle_, X, scratch_, Y, T, N, K, ldy_eff, (cudaStream_t) stream_);
+            }
+        }
+        if (handled) {
+            if (side_scratch_) (void) cudaEventRecord((cudaEvent_t) side_free_[0], (cudaStream_t) stream_);
+            return;
+        }
     }
 #endif
 #ifndef STRATA_USE_HIP

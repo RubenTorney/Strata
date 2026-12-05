@@ -136,6 +136,13 @@ public:
     /// then the block for `anchor` (the last committed token, at pos0 + n_new).  `drafts` / `probs` get kDrafts entries (the
     /// selector's pick and its probability).  The taps pointer must be the same device buffer on every call (graphs are captured on it).
     bool draft(const float* taps_dev, int n_new, int64_t pos0, int32_t anchor, int32_t* drafts, float* probs, std::string& err);
+    struct TreeCandidates {
+        int32_t top4[4] = {-1, -1, -1, -1};
+        float   p4[4]   = {0.f, 0.f, 0.f, 0.f};
+        int32_t tok2_1 = -1, tok3_1 = -1, tok1_1_alt = -1, tok2_2 = -1;
+        float   p2_1 = 0.f,  p3_1 = 0.f,  p1_1_alt = 0.f,  p2_2 = 0.f;
+    };
+    void tree_candidates(TreeCandidates& out) const;
 
     /// draft() in two halves: draft_launch queues the round's graph and returns, draft_finish waits and reads the picks.  Several drafters (batch slots, each on its
     /// own stream) can launch first and finish after, so their graphs run at the same time.

@@ -34,6 +34,10 @@ bool dense_i8_tc_prefill_enabled();
 bool dense_i8_tc_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,
                       int n_in, int n_out, int T, void* stream);
 
+/// Fused pair Q8_0 INT8 TC GEMM for T in [1..8]: computes Y1 = X * W1^T and Y2 = X * W2^T in one launch.
+bool dense_q8_t8_pair_mmvq(const void* w1, const void* w2, const void* x_q8_1, float* y1, float* y2,
+                           int n_in, int n_out, int T, void* stream);
+
 /// Required scratch bytes for `dense_i8_tc_prefill` (holds quantized `block_q8_1` rows for `T` tokens of width `K`).
 size_t dense_i8_tc_prefill_scratch_bytes(int64_t T, int64_t K);
 

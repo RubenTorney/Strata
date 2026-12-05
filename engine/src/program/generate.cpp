@@ -25774,6 +25774,11 @@ int main(int argc, char** argv) {
         std::vector<float> hash_rows;
         std::vector<int64_t> accepted_hist((size_t) o.spec, 0);
         int64_t rounds = 0, drafts_total = 0, drafts_ok = 0, corrupt_counter = 0;
+        strata::core::Dflash2Drafter::TreeCandidates df2_tc{};
+        int64_t df2_tree_rounds = 0, df2_tree_branch_wins = 0, df2_tree_toks = 0;
+        const int df2_tree_mode = [] { const char* e = std::getenv("STRATA_DF2_TREE"); return (e && e[0]) ? std::atoi(e) : 0; }();
+        const float df2_tree_p0 = [] { const char* e = std::getenv("STRATA_DF2_TREE_P0"); return (e && e[0]) ? (float) std::atof(e) : 0.72f; }();
+        const double df2_tree_cal = [] { const char* e = std::getenv("STRATA_DF2_TREE_CAL"); return (e && e[0]) ? std::atof(e) : 1.0; }();
         if (use_mtp && S_mtp < o.spec) mtp.set_max_drafts(S_mtp - 1);
         strata::spec::SuffixDrafter sfx(std::max(1, o.suffix_draft), 64, (size_t) o.max_context + 4096);
         strata::spec::DraftPolicy policy(o.spec);   // MTP or lookup window (see draft_policy.hpp)
@@ -25869,7 +25874,9 @@ int main(int argc, char** argv) {
                 int32_t dd[strata::core::Dflash2Drafter::kDrafts];
                 float pp[strata::core::Dflash2Drafter::kDrafts];
                 if (!df2.draft(ver.tap_dev(), a_ + 1, p, outv[(size_t) a_], dd, pp, err)) return false;
+                for (size_t i = 0; i < drafts.size(); ++i) { drafts[i] = 0; dprob[i] = 0.0f; }
                 for (size_t i = 0; i < drafts.size() && i < (size_t) strata::core::Dflash2Drafter::kDrafts; ++i) { drafts[i] = dd[i]; dprob[i] = pp[i]; }
+                df2.tree_candidates(df2_tc);
                 // what the MTP does while it drafts: the PLE rows of the tokens the next window will hold are read ahead
                 // (the window's gather would otherwise wait for them: 1.8 ms a round on strix)
                 if (ss.ple.ready() && ss.ple.table != nullptr) {
@@ -26005,6 +26012,145 @@ int main(int argc, char** argv) {
                 if (o.spec_corrupt > 0 && (++corrupt_counter % o.spec_corrupt) == 0) d = (d + 1) % (int32_t) n_vocab;
                 window[(size_t) i] = d;
             }
+            bool use_tree = false;
+            int8_t tree_parent[strata::kernels::kTreeMaxT] = {-1, 0, 1, 2, 3, 4, 5, 6};
+#if defined(STRATA_HAVE_DFLASH2)
+            if (df2_tree_mode > 0 && spec_uses_df2 && !first_window && !from_sfx && chain_n == 0 &&
+                o.spec_corrupt <= 0 && (sp.greedy || sp.temperature <= 0.0f) && t_cycle.empty() && !gated_proposal &&
+                ver.last_stage() && room >= 4 && df2_tc.top4[1] >= 0) {
+                const int tmax = std::min<int>(room, strata::kernels::kTreeMaxT);
+                if (df2_tree_mode == 6 || df2_tree_mode == 8) {
+                    const int tt = std::min(df2_tree_mode, tmax);
+                    if (df2_tc.p4[0] < df2_tree_p0 && tt >= 6) {
+                        if (tt == 6) {
+                            // 0:x, 1:#1_0, 2:#1_1, 3:#2_0, 4:#2_1, 5:#3_0
+                            int32_t wt[6] = {x, drafts[0], drafts[1], df2_tc.top4[1],
+                                             df2_tc.tok2_1 >= 0 ? df2_tc.tok2_1 : drafts[2],
+                                             df2_tc.top4[2] >= 0 ? df2_tc.top4[2] : drafts[3]};
+                            int8_t  wp[6] = {-1, 0, 1, 0, 3, 0};
+                            if (df2_tc.tok2_1 < 0) wp[4] = 2;
+                            if (df2_tc.top4[2] < 0) wp[5] = wp[4] == 2 ? 4 : 2;
+                            T = 6;
+                            for (int i = 0; i < 6; ++i) { window[(size_t) i] = wt[i]; tree_parent[i] = wp[i]; }
+                            use_tree = true;
+                        } else if (tt == 8) {
+                            // 0:x, 1:#1_0, 2:#1_1, 3:#1_2, 4:#2_0, 5:#2_1, 6:#3_0, 7:#4_0
+                            int32_t wt[8] = {x, drafts[0], drafts[1], drafts[2], df2_tc.top4[1],
+                                             df2_tc.tok2_1 >= 0 ? df2_tc.tok2_1 : drafts[3],
+                                             df2_tc.top4[2] >= 0 ? df2_tc.top4[2] : drafts[4],
+                                             df2_tc.top4[3] >= 0 ? df2_tc.top4[3] : drafts[5]};
+                            int8_t  wp[8] = {-1, 0, 1, 2, 0, 4, 0, 0};
+                            if (df2_tc.tok2_1 < 0) wp[5] = 3;
+                            if (df2_tc.top4[2] < 0) wp[6] = 3;
+                            if (df2_tc.top4[3] < 0) wp[7] = 3;
+                            T = 8;
+                            for (int i = 0; i < 8; ++i) { window[(size_t) i] = wt[i]; tree_parent[i] = wp[i]; }
+                            use_tree = true;
+                        }
+                    }
+                } else {
+                    // STRATA_DF2_TREE=1/2: Optimal dynamic E[tok]/ms prefix-closed tree over DFlash2 candidates!
+                    struct Cand { int32_t tok; int parent; double prob; int order; };
+                    Cand cands[16];
+                    int nc = 0;
+                    cands[nc++] = {x, -1, 1.0, 0}; // 0: anchor
+                    auto calp = [&](double pr) { return df2_tree_cal == 1.0 ? pr : std::pow(std::max(1e-6, pr), df2_tree_cal); };
+                    double pcum = 1.0;
+                    int prev_id = 0;
+                    for (int k = 0; k < 7 && k < (int) drafts.size(); ++k) {
+                        pcum *= calp((double) dprob[(size_t) k]);
+                        int cid = nc;
+                        cands[nc++] = {drafts[(size_t) k], prev_id, pcum, k + 1};
+                        prev_id = cid;
+                    }
+                    // #1_1_alt (child of #1_0 = cand 1)
+                    if (df2_tc.tok1_1_alt >= 0 && df2_tc.tok1_1_alt != drafts[1]) {
+                        cands[nc++] = {df2_tc.tok1_1_alt, 1, calp((double) df2_tc.p4[0]) * calp((double) df2_tc.p1_1_alt), 10};
+                    }
+                    // #2_0 -> #2_1 -> #2_2
+                    if (df2_tc.top4[1] >= 0 && df2_tc.top4[1] != drafts[0]) {
+                        const double p20 = calp((double) df2_tc.p4[1]);
+                        int id20 = nc;
+                        cands[nc++] = {df2_tc.top4[1], 0, p20, 20};
+                        if (df2_tc.tok2_1 >= 0) {
+                            const double p21 = p20 * calp((double) df2_tc.p2_1);
+                            int id21 = nc;
+                            cands[nc++] = {df2_tc.tok2_1, id20, p21, 21};
+                            if (df2_tc.tok2_2 >= 0) {
+                                cands[nc++] = {df2_tc.tok2_2, id21, p21 * calp((double) df2_tc.p2_2), 22};
+                            }
+                        }
+                    }
+                    // #3_0 -> #3_1
+                    if (df2_tc.top4[2] >= 0 && df2_tc.top4[2] != drafts[0] && df2_tc.top4[2] != df2_tc.top4[1]) {
+                        const double p30 = calp((double) df2_tc.p4[2]);
+                        int id30 = nc;
+                        cands[nc++] = {df2_tc.top4[2], 0, p30, 30};
+                        if (df2_tc.tok3_1 >= 0) {
+                            cands[nc++] = {df2_tc.tok3_1, id30, p30 * calp((double) df2_tc.p3_1), 31};
+                        }
+                    }
+                    // #4_0
+                    if (df2_tc.top4[3] >= 0 && df2_tc.top4[3] != drafts[0] && df2_tc.top4[3] != df2_tc.top4[1] && df2_tc.top4[3] != df2_tc.top4[2]) {
+                        cands[nc++] = {df2_tc.top4[3], 0, calp((double) df2_tc.p4[3]), 40};
+                    }
+                    static const double kLatMs[9] = {0.0, 7.52, 8.56, 9.16, 9.82, 10.46, 11.10, 11.97, 12.72};
+                    bool in_t[16] = {};
+                    int chosen[strata::kernels::kTreeMaxT];
+                    int n_ch = 0;
+                    in_t[0] = true; chosen[n_ch++] = 0;
+                    double etok = 1.0;
+                    double best_rate = etok / kLatMs[1];
+                    int best_k = 1;
+                    for (int sz = 2; sz <= tmax; ++sz) {
+                        int best_c = -1;
+                        double best_p = -1.0;
+                        for (int c = 1; c < nc; ++c) {
+                            if (!in_t[c] && in_t[cands[c].parent] && cands[c].prob > best_p) {
+                                best_p = cands[c].prob;
+                                best_c = c;
+                            }
+                        }
+                        if (best_c < 0) break;
+                        in_t[best_c] = true;
+                        chosen[n_ch++] = best_c;
+                        etok += best_p;
+                        const double rate = etok / kLatMs[sz];
+                        if (rate > best_rate) { best_rate = rate; best_k = sz; }
+                    }
+                    bool sel_c[16] = {};
+                    for (int i = 0; i < best_k; ++i) sel_c[chosen[i]] = true;
+                    int dfs_cid[strata::kernels::kTreeMaxT];
+                    int8_t dfs_par[strata::kernels::kTreeMaxT];
+                    int dfs_n = 0;
+                    auto dfs = [&](auto&& self, int cid, int8_t par_pos) -> void {
+                        int my_pos = dfs_n++;
+                        dfs_cid[my_pos] = cid;
+                        dfs_par[my_pos] = par_pos;
+                        int kids[16]; int nk = 0;
+                        for (int c = 1; c < nc; ++c) if (sel_c[c] && cands[c].parent == cid) kids[nk++] = c;
+                        for (int i = 0; i < nk; ++i)
+                            for (int j = i + 1; j < nk; ++j)
+                                if (cands[kids[j]].order < cands[kids[i]].order) std::swap(kids[i], kids[j]);
+                        for (int i = 0; i < nk; ++i) self(self, kids[i], (int8_t) my_pos);
+                    };
+                    dfs(dfs, 0, -1);
+                    bool is_linear = true;
+                    for (int i = 1; i < dfs_n; ++i) if (dfs_par[i] != i - 1) { is_linear = false; break; }
+                    if (!is_linear && dfs_n >= 3) {
+                        T = dfs_n;
+                        for (int i = 0; i < T; ++i) {
+                            window[(size_t) i] = cands[dfs_cid[i]].tok;
+                            tree_parent[i] = dfs_par[i];
+                        }
+                        use_tree = true;
+                    } else if (df2_tree_mode == 2) {
+                        T = dfs_n;
+                        for (int i = 0; i < T; ++i) window[(size_t) i] = cands[dfs_cid[i]].tok;
+                    }
+                }
+            }
+#endif
             drive.d.layers = 0;
             drive.d.experts = 0;
             drive.d.failed = false;
@@ -26039,7 +26185,10 @@ int main(int argc, char** argv) {
             else if (strata::spec::mtp_q_applies(use_mtp, spec_uses_df2, use_mtp && mtp.prob(), from_sfx, first_window, T_mtp) && o.spec_corrupt <= 0)
                 ver.set_spec_q(mtp.spec_q(), T_mtp - 1);
             const auto decode_pool_fn = use_mtp && mtp.prob() ? &drive_pool_multi_invariant : &drive_pool_multi;
-            if (!ver.run(T, window.data(), p, decode_pool_fn, &drive, outv.data(), err)) {
+            const bool run_ok = use_tree
+                ? ver.run_tree(T, window.data(), tree_parent, p, decode_pool_fn, &drive, outv.data(), err)
+                : ver.run(T, window.data(), p, decode_pool_fn, &drive, outv.data(), err);
+            if (!run_ok) {
                 // The graph of a window size is captured the first time it is used, and the draft source took VRAM: when the capture runs
                 // out of memory the window gets one row narrower (the widths below it are already captured) instead of the run failing.
                 if (T > 2 && !first_window && !gated_proposal && err.find("out of memory") != std::string::npos) {
@@ -26077,7 +26226,32 @@ int main(int argc, char** argv) {
                 }
             }
             int a = 0;
-            while (a < T - 1 && window[(size_t) a + 1] == outv[(size_t) a]) ++a;
+            int tree_win_rows[strata::kernels::kTreeMaxT] = {0, 1, 2, 3, 4, 5, 6, 7};
+            if (use_tree) {
+                int32_t win_emitted[strata::kernels::kTreeMaxT];
+                int cur = 0;
+                tree_win_rows[0] = 0;
+                win_emitted[0] = outv[0];
+                bool non_primary = false;
+                while (a < T - 1) {
+                    int nxt = -1;
+                    for (int j = cur + 1; j < T; ++j) {
+                        if (tree_parent[j] == cur && window[(size_t) j] == outv[(size_t) cur]) { nxt = j; break; }
+                    }
+                    if (nxt < 0) break;
+                    ++a;
+                    cur = nxt;
+                    if (cur != a) non_primary = true;
+                    tree_win_rows[a] = cur;
+                    win_emitted[a] = outv[(size_t) cur];
+                }
+                for (int i = 0; i <= a; ++i) outv[(size_t) i] = win_emitted[i];
+                ++df2_tree_rounds;
+                df2_tree_toks += (a + 1);
+                if (non_primary) ++df2_tree_branch_wins;
+            } else {
+                while (a < T - 1 && window[(size_t) a + 1] == outv[(size_t) a]) ++a;
+            }
             const bool initial_round = first_window;   // a single-row window: no proposal to learn from
             if (first_window) {
                 first_window = false;
@@ -26103,6 +26277,11 @@ int main(int argc, char** argv) {
                 adapt_thr = std::thread([&, u = std::move(usnap)] { strata::platform::name_this_thread("strata-adapt"); strata::aux_cpus::pin_current_thread(); adapt_ok = adapt(u); });
             }
             strata::core::progress_at("spec loop: commit", (int64_t) T);
+            if (use_tree && !ver.compact_tree_rows(tree_win_rows, a + 1, err)) {
+                if (adapt_thr.joinable()) adapt_thr.join();
+                std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+                return 1;
+            }
             if (!ver.commit(a + 1, err)) {
                 if (adapt_thr.joinable()) adapt_thr.join();
                 std::fprintf(stderr, "strata generate: %s\n", err.c_str());
@@ -26200,6 +26379,12 @@ int main(int argc, char** argv) {
                 if (!rs.empty()) std::printf("routed experts per window width:\n%s", rs.c_str());
             }
         }
+        if (df2_tree_rounds > 0)
+            std::printf("%-24s %lld/%lld rounds (%.1f%%), branch rescues %lld, %.2f tok/tree-round\n",
+                        "df2 tree verify", (long long) df2_tree_rounds, (long long) rounds,
+                        rounds > 0 ? 100.0 * (double) df2_tree_rounds / (double) rounds : 0.0,
+                        (long long) df2_tree_branch_wins,
+                        (double) df2_tree_toks / (double) df2_tree_rounds);
         std::printf("%-24s", "accepted per round");
         for (size_t i = 0; i < accepted_hist.size(); ++i) std::printf(" %zu:%lld", i, (long long) accepted_hist[i]);
         std::printf("\n");

@@ -80,6 +80,21 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
         if (strata::core::q4_opt_enabled()) {
             t.push_back({"STRATA_QFUSE", "1"});
             t.push_back({"STRATA_SMALL_UNR", "3"});
+            // Solo Turbo v8 sm_86 (RTX 3090 280W): Prefill IMMA.16832 Q8_0xINT8 +
+            // T=1..8 zero-VRAM TC/cp.async16 decode stack (-2.58 ms/round at T=8: 14.36 -> 11.78 ms, +21.9%).
+            t.push_back({"STRATA_PF_Q8_TC", "6"});
+            t.push_back({"STRATA_Q8_T8_TC", "1"});
+            t.push_back({"STRATA_GDN_SPLIT", "4"});
+            t.push_back({"STRATA_BF16_TC_T8", "7"});
+            t.push_back({"STRATA_SH_Q8_TC", "5"});
+            t.push_back({"STRATA_Q6K_HEAD_TC", "1"});
+            t.push_back({"STRATA_Q6K_HEAD_MIN_T", "1"});
+            t.push_back({"STRATA_PLE_BATCH", "1"});
+            t.push_back({"STRATA_DF_PLE", "1"});
+            t.push_back({"STRATA_QSA_SPLIT_ATTN", "1"});
+            t.push_back({"STRATA_HC_Q8_UP_V2", "1"});
+            t.push_back({"STRATA_HEAD_WIDE2", "1"});
+            t.push_back({"STRATA_DF2_LOOKUP_SKIP", "4"});
         }
 #endif
         if (!defaults026 && adapt_fetch_default_card(major, minor, main_vram_bytes)) t.push_back({"STRATA_ADAPT_FETCH", "2"});

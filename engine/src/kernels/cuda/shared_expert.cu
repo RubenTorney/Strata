@@ -30,6 +30,7 @@
 #include "strata/kernels/s2_gemv_q8.hpp"
 #include "strata/kernels/s_gemv.hpp"
 #include "strata/kernels/native_mmvq.hpp"
+#include "strata/kernels/dense_i8_tc.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 
 #include <cuda_fp16.h>
@@ -243,7 +244,13 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
     const bool use_gu_il = (nw.q8_1_il != nullptr) && (n_tok >= 2) &&
                            (native_mmvq_il_supported(nw.gate_type, n_tok, (int) n_ff) ||
                             native_mmvq_il_supported(nw.up_type, n_tok, (int) n_ff));
-    if (use_gu_il) {
+    static const int sh_q8_tc_min_t = [] { const char* e = std::getenv("STRATA_SH_Q8_TC"); return (e && e[0]) ? std::atoi(e) : 0; }();
+    const bool sh_gu_tc = sh_q8_tc_min_t > 0 && n_tok >= sh_q8_tc_min_t && n_tok <= 8 &&
+                          nw.gate_type == 8 && nw.up_type == 8 && (n_embd % 256) == 0 &&
+                          dense_q8_t8_pair_mmvq(nw.gate_data, nw.up_data, x_q8_1, gate, up, (int) n_embd, (int) n_ff, n_tok, stream);
+    if (sh_gu_tc) {
+        // fused pair IMMA TC completed gate + up
+    } else if (use_gu_il) {
         native_q8_1_interleave(x_q8_1, nw.q8_1_il, (int) n_embd, n_tok, stream);
         native_mmvq_il(nw.gate_type, nw.gate_data, x_q8_1, nw.q8_1_il, gate, (int) n_embd, (int) n_ff, n_tok, stream);
         native_mmvq_il(nw.up_type, nw.up_data, x_q8_1, nw.q8_1_il, up, (int) n_embd, (int) n_ff, n_tok, stream);
@@ -272,7 +279,12 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
         native_swiglu_kernel<<<(unsigned) ((n + THREADS - 1) / THREADS), THREADS, 0, cs>>>(gate, up, gate, n);
         native_quantize_q8_1(gate, nw.q8_1, (int) n_ff, n_tok, stream);
     }
-    if (nw.q8_1_il != nullptr && n_tok >= 2 && native_mmvq_il_supported(nw.down_type, n_tok, (int) n_embd)) {
+    const bool sh_dn_tc = sh_q8_tc_min_t > 0 && n_tok >= sh_q8_tc_min_t && n_tok <= 8 &&
+                          nw.down_type == 8 && (n_ff % 256) == 0 &&
+                          dense_i8_tc_mmvq(nw.down_type, nw.down_data, nw.q8_1, out, (int) n_ff, (int) n_embd, n_tok, stream);
+    if (sh_dn_tc) {
+        // IMMA TC completed shared down
+    } else if (nw.q8_1_il != nullptr && n_tok >= 2 && native_mmvq_il_supported(nw.down_type, n_tok, (int) n_embd)) {
         native_q8_1_interleave(nw.q8_1, nw.q8_1_il, (int) n_ff, n_tok, stream);
         native_mmvq_il(nw.down_type, nw.down_data, nw.q8_1, nw.q8_1_il, out, (int) n_ff, (int) n_embd, n_tok, stream);
     } else {

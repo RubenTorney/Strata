@@ -7,6 +7,7 @@
 #include "strata/kernels/dflash2.hpp"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/native_mmvq.hpp"
+#include "strata/kernels/dense_i8_tc.hpp"
 #include "strata/kernels/native_qsa.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 
@@ -605,7 +606,11 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope) 
         if (!skip_part("head")) {
             // the verify window's head kernel (interleaved activations, rows a warp by the card's table): bitwise native_mmvq's output, so the drafts are the same
             static const bool il_on = [] { const char* e = std::getenv("STRATA_DF2_HEAD_IL"); return !(e && e[0] == '0'); }();
-            if (il_on && native_mmvq_il_supported(head_type_, ndraft_, (int) n_dvocab_)) {
+            static const int df2_head_tc = [] { const char* e = std::getenv("STRATA_Q6K_HEAD_TC"); return (e && e[0]) ? std::atoi(e) : 0; }();
+            if (df2_head_tc > 0 && head_type_ == 14 && (N_ % 256) == 0 &&
+                dense_i8_tc_mmvq(head_type_, head_w_, xq_, logits_, N_, (int) n_dvocab_, ndraft_, cs)) {
+                // Q6_K draft head on INT8 Tensor Cores
+            } else if (il_on && native_mmvq_il_supported(head_type_, ndraft_, (int) n_dvocab_)) {
                 native_q8_1_interleave(xq_, xil_, N_, ndraft_, cs);
                 native_mmvq_il(head_type_, head_w_, xq_, xil_, logits_, N_, (int) n_dvocab_, ndraft_, cs);
             } else
@@ -1271,6 +1276,20 @@ bool Dflash2Drafter::draft_finish(int32_t* drafts, float* probs, std::string& er
     ms_draft += ms_since(t0);
     ++rounds;
     return true;
+}
+
+void Dflash2Drafter::tree_candidates(TreeCandidates& out) const {
+    if (!h_out_) { out = {}; return; }
+    const volatile int32_t* ti = (const volatile int32_t*) h_out_;
+    const volatile float*   pf = (const volatile float*) h_out_;
+    for (int i = 0; i < 4; ++i) {
+        out.top4[i] = ti[8 + i];
+        out.p4[i]   = pf[24 + i];
+    }
+    out.tok2_1     = ti[12]; out.p2_1     = pf[28];
+    out.tok3_1     = ti[13]; out.p3_1     = pf[29];
+    out.tok1_1_alt = ti[14]; out.p1_1_alt = pf[30];
+    out.tok2_2     = ti[15]; out.p2_2     = pf[31];
 }
 
 bool Dflash2Drafter::debug_ring(std::vector<float>& kv, std::vector<int64_t>& tags, std::string& err) {

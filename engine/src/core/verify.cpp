@@ -64,6 +64,7 @@
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/native_mmvq.hpp"
+#include "strata/kernels/dense_i8_tc.hpp"
 #include "strata/kernels/megakernel.hpp"
 #include "strata/kernels/vhead_bitplane.hpp"
 #include "strata/core/dispatch_stats.hpp"
@@ -809,6 +810,13 @@ Verifier::~Verifier() {
     for (auto& row : exec_nr_)
         for (auto& e : row)
             if (e) cudaGraphExecDestroy(e);
+    for (auto& row : tree_exec_)
+        for (auto& e : row)
+            if (e) cudaGraphExecDestroy(e);
+    for (auto& row : tree_exec_nr_)
+        for (auto& e : row)
+            if (e) cudaGraphExecDestroy(e);
+    if (h_tree_meta_) cudaFreeHost(h_tree_meta_);
 #ifdef STRATA_WITH_LOOP
     for (size_t v = 0; v < cyc_graphs_.size(); ++v) {   // (the loaded visit's graphs are exec_ / exec_nr_ above)
         if ((int) v == cyc_loaded_) continue;
@@ -1132,7 +1140,8 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
               mapped(64, (void**) &h_flagB_, (void**) &m_flagB_) &&
               mapped(64, (void**) &h_plan_err_, (void**) &m_plan_err_) &&
               mapped(64, (void**) &h_mk_stall_, (void**) &m_mk_stall_) &&
-              mapped(T * K * N * 4, (void**) &h_ymiss_, (void**) &m_ymiss_);
+              mapped(T * K * N * 4, (void**) &h_ymiss_, (void**) &m_ymiss_) &&
+              mapped(sizeof(strata::kernels::VerifyTreeMeta), (void**) &h_tree_meta_, (void**) &m_tree_meta_);
 #ifdef STRATA_WITH_LOOP
     if (ok && strata::kernels::loop_adapter().loaded()) {
         const size_t cd_cap = ((size_t) T + 3u) & ~3u;   // copy_from_mapped copies multiples of 4 floats
@@ -1284,6 +1293,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     // ---- the device arena: the same sequence counted, then carved
     auto carve = [&](Bump& b) {
         tok_ = b.take<int32_t>(T); step_ = b.take<int32_t>(T * strata::kernels::kStepCount);
+        d_tree_meta_ = b.take<strata::kernels::VerifyTreeMeta>(1);
         pos_ = b.take<int32_t>(T * (NH + NKV + IQ)); commit_ = b.take<int32_t>(2 + T);
         ple_ = b.take<float>(T * N); emb_ = b.take<float>(T * N); R_ = b.take<float>(T * HC * N);
 #ifdef STRATA_WITH_LOOP
@@ -1680,9 +1690,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     auto Rt = [&](int t) { return R_ + (size_t) t * HC * N; };
     // a batch window is one group; a window past kVerifyMaxT tokens is always two (--lookup-max-t: each group holds
     // at most kVerifyMaxT, what the per-group kernels and the CPU experts take)
-    const int G = ((split_ && T >= 2) || T > kVerifyMaxT) && !batch_rec_ ? 2 : 1;
+    const int G = ((split_ && T >= 2) || T > kVerifyMaxT) && !batch_rec_ && !tree_rec_ ? 2 : 1;
     // Pipelined windows must wait for the host verdict/snapshot fence before mutating state.
-    const bool self_commit = T == 1 && !always_publish_ && !batch_rec_ && !STRATA_QFUSE_BLOCKS_SELF_COMMIT() && one_token_self_commit();   // see Verifier::commit
+    const bool self_commit = T == 1 && !always_publish_ && !batch_rec_ && !tree_rec_ && !STRATA_QFUSE_BLOCKS_SELF_COMMIT() && one_token_self_commit();   // see Verifier::commit
     static const bool dec_batch = [] { const char* v = std::getenv("STRATA_DEC_BATCH"); return v == nullptr || std::atoi(v) != 0; }();
     // A batch window's rows that belong to one slot (its token, then its proposals: --batch-mtp, the pipelined groups'
     // drafts) take the solo window's launches over that run: the K/V and indexer appends, the block scores, the top-k,
@@ -1731,7 +1741,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #endif
     };
     bool sg_gated_[2] = {false, false};   // per group: the combine applies the shared gate
-    if (!batch_rec_) groups_[T] = G;
+    if (!batch_rec_ && !tree_rec_) groups_[T] = G;
     // Programmatic dependent launch (pdl.hpp; sm_90+, opt-in: STRATA_DF_PDL=1): the window's quantizations and dense
     // projections may start while the kernel before them finishes, loading their weights before they wait for its
     // output.  Only a launch whose predecessors in the graph are all kernels gets programmatic edges; every value is
@@ -1846,6 +1856,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     }
     copy_i32_from_mapped(step_, m_step_, (int64_t) T * kStepCount, in_s);
     copy_i32_from_mapped(pos_, m_pos_, (int64_t) MT * (NH + NKV + IQ), in_s);
+    if (tree_rec_)
+        copy_i32_from_mapped(reinterpret_cast<int32_t*>(d_tree_meta_),
+                             reinterpret_cast<const int32_t*>(m_tree_meta_),
+                             (int64_t) (sizeof(VerifyTreeMeta) / 4), in_s);
     // per-ROW positions of the K rows [t][NKV] and the indexer query rows [t][IQ] (for batched RoPE)
     const int32_t* pos_k = pos_ + MT * NH;
     const int32_t* pos_i = pos_ + MT * (NH + NKV);
@@ -1978,7 +1992,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             static const bool ple_batch = [] { const char* e = std::getenv("STRATA_PLE_BATCH"); return e && e[0] == '1'; }();
             PleWeights pw = ss.ple.w;
             const bool nkey = pw.key_native_data != nullptr && pw.key_bf16 == nullptr;
-            const bool batched = !ple_batch_kv && ple_batch && n > 1 && (pw.key_bf16 != nullptr || nkey) && ple_native_bf16_enabled();
+            const bool batched = !ple_batch_kv && (ple_batch || tree_rec_) && n > 1 && (pw.key_bf16 != nullptr || nkey) && ple_native_bf16_enabled();
             if (ple_batch_kv) {
                 try {
                     bf16_gemv_fp32_mmvf_multi(ple_ + (size_t) tb * N, N, ss.ple.w.key_bf16,
@@ -2013,7 +2027,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 const char* e = std::getenv("STRATA_DF_PLE");
                 return e != nullptr && std::atoi(e) != 0;
             }();
-            const bool ple_post = (ple_batch_kv || (batched && ple_native_postops_enabled())) && ple_post_env && (!batch_rec_ || (slot_runs && !keep_rows));
+            const bool ple_post = (ple_batch_kv || (batched && ple_native_postops_enabled())) && (ple_post_env || tree_rec_) && (!batch_rec_ || (slot_runs && !keep_rows));
             // #783 PR-g (stuchapin909): the window's residual writes in one launch (STRATA_NO_MULTI_GR=1: per token)
             const bool multi_write = !ple_post && dec_batch && !g_no_multi_gr && n > 1;
             if (multi_write) gr_write_multi(Rt(tb), bo_ + tb * N, inj2_ + tb * HC, gs, Rt(tb), n, cs);
@@ -2038,6 +2052,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                                           slot_ss(first).ple_hist, ss.ple.w, qn, gated, pgate, m,
                                                           hist_snap_ + (size_t) first * HS, cs);
                         }
+                    } else if (tree_rec_) {
+                        native_ple_postops_batch_snap_tree(pk_buf + (size_t) tb * HC * N, Rt(tb), pv_buf + (size_t) tb * N, ss.ple.hist,
+                                                           ss.ple.w, qn, gated, pgate, n, hist_snap_ + (size_t) tb * HS,
+                                                           &d_tree_meta_->ple_tap[0][0], &d_tree_meta_->ple_snap[0][0], cs);
                     } else {
                         native_ple_postops_batch_snap(pk_buf + (size_t) tb * HC * N, Rt(tb), pv_buf + (size_t) tb * N, ss.ple.hist,
                                                       ss.ple.w, qn, gated, pgate, n, hist_snap_ + (size_t) tb * HS, cs);
@@ -2243,10 +2261,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                 df_side_[1]);
                 }
 #ifdef STRATA_WITH_LOOP
-                const bool fuse_ab = fuse_convab_on() && !gdn_br && !batch_rec_ && !prof_on_ && !gdn_sidem && !has_ab_l;
+                const bool fuse_ab = !tree_rec_ && fuse_convab_on() && !gdn_br && !batch_rec_ && !prof_on_ && !gdn_sidem && !has_ab_l;
                 strata::dispatch::notef("gdn layer: side_gates=%ld side_proj=%ld df_branch=%ld", (long) gdn_sidem, (long) gdn_side_proj, (long) gdn_br);
 #else
-                const bool fuse_ab = fuse_convab_on() && !br && !batch_rec_ && !prof_on_ && !sidem;   // the side mixer computes the gates on its branch
+                const bool fuse_ab = !tree_rec_ && fuse_convab_on() && !br && !batch_rec_ && !prof_on_ && !sidem;   // the side mixer computes the gates on its branch
                 strata::dispatch::notef("gdn layer: side_gates=%ld side_proj=%ld df_branch=%ld", (long) sidem, (long) side_proj, (long) br);
 #endif
                 strata::dispatch::notef("gdn layer: conv+ab fused=%ld batch_rows=%ld", (long) fuse_ab, (long) batch_rec_);
@@ -2275,6 +2293,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                       xm, (const uint16_t*) wa->data, (const uint16_t*) wb->data, (const float*) wdt->data,
                                       (const float*) wsa->data, gate + (size_t) tb * HV, beta + (size_t) tb * HV, (int) N,
                                       (int) HV, cs);
+                else if (tree_rec_)
+                    gdn_conv_l2_tree_multi(conv, qkv, (const float*) wc->data, hb, (int) C, (int) (2 * HK), EPS, n,
+                                           &d_tree_meta_->gdn_anc[0][0], cs);
                 else
                 gdn_conv_l2_multi(conv, qkv, (const float*) wc->data, hb, (int) C, (int) (2 * HK), EPS, n, cs, tb,
                                   self_commit);
@@ -2363,6 +2384,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                             (const float*) wnm->data, EPS, y_ + (size_t) first * ZV,
                                             (int) HK, (int) HV, t - first, keep_rows ? one_ : nullptr, cs, 0);
                     }
+                } else if (tree_rec_) {
+                    gdn_step_tree_norm_multi(state, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS, y_,
+                                             (int) HK, (int) HV, n, d_tree_meta_->gdn_save, d_tree_meta_->gdn_load, cs,
+                                             g_qfuse() ? (void*) xq_ : nullptr);
                 } else
                 gdn_step_norm_multi(state, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS, y_, (int) HK,
                                     (int) HV, te, self_commit ? one_ : nullptr, cs, tb, g_qfuse() ? (void*) xq_ : nullptr);
@@ -2643,17 +2668,20 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         }
                         return;
                     }
+                    const int32_t* const sel_st = tree_rec_ ? d_tree_meta_->sel_step : step_;
                     if (sel_long_) {   // STRATA_SELECT_LONG: the long-context window graphs (the same ids)
-                        qsa_block_scores_long(st.idx_pooled, st.idx_dead, qidx_ + tb * IQ * ID, step_ + tb * kStepCount, n,
+                        qsa_block_scores_long(st.idx_pooled, st.idx_dead, qidx_ + tb * IQ * ID, sel_st + tb * kStepCount, n,
                                               max_blocks_, s, scores_ + (size_t) tb * max_blocks_, ns, -1);
-                        qsa_block_topk_long(scores_ + (size_t) tb * max_blocks_, step_ + tb * kStepCount, n, max_blocks_,
+                        qsa_block_topk_long(scores_ + (size_t) tb * max_blocks_, sel_st + tb * kStepCount, n, max_blocks_,
                                             cap_, s, sel_ + (size_t) tb * cap_, ns, -1, topk_scratch_);
+                        if (tree_rec_) qsa_tree_remap_sel(sel_ + (size_t) tb * cap_, cap_, d_tree_meta_, n, ns);
                         return;
                     }
-                    qsa_block_scores(st.idx_pooled, st.idx_dead, qidx_ + tb * IQ * ID, step_ + tb * kStepCount, n, max_blocks_,
+                    qsa_block_scores(st.idx_pooled, st.idx_dead, qidx_ + tb * IQ * ID, sel_st + tb * kStepCount, n, max_blocks_,
                                      s, scores_ + (size_t) tb * max_blocks_, ns);
-                    qsa_block_topk(scores_ + (size_t) tb * max_blocks_, step_ + tb * kStepCount, n, max_blocks_, cap_, s,
+                    qsa_block_topk(scores_ + (size_t) tb * max_blocks_, sel_st + tb * kStepCount, n, max_blocks_, cap_, s,
                                    sel_ + (size_t) tb * cap_, ns);
+                    if (tree_rec_) qsa_tree_remap_sel(sel_ + (size_t) tb * cap_, cap_, d_tree_meta_, n, ns);
                 };
                 // the attention's queries: the projection (mm on cs, which may read F4's interleaved copy; on a branch
                 // F4's kernel too, its copy written on cs before the fork - bitwise the same), the q/gate
@@ -2720,8 +2748,15 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 }
                 if (!sidem) idx_key(cs);
                 stamp(l, 7, grp);
-                mm(wk, kcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD));
-                mm(wv, vcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD));
+                static const int kv_q8_tc_min_t = [] { const char* e = std::getenv("STRATA_SH_Q8_TC"); return (e && e[0]) ? std::atoi(e) : 0; }();
+                if (!(kv_q8_tc_min_t > 0 && n >= kv_q8_tc_min_t && n <= 8 && wk->native_type == 8 && wv->native_type == 8 &&
+                      (N % 256) == 0 &&
+                      strata::kernels::dense_q8_t8_pair_mmvq(wk->native_data, wv->native_data, xq_,
+                                                             kcur_ + tb * NKV * HD, vcur_ + tb * NKV * HD,
+                                                             (int) N, (int) (NKV * HD), n, cs))) {
+                    mm(wk, kcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD));
+                    mm(wv, vcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD));
+                }
 #ifdef STRATA_WITH_LOOP
                 if (has_qsa_l) {
                     loop_lora_add(xm, (int) N, kcur_ + (size_t) tb * NKV * HD, (int) (NKV * HD), pass, l,
@@ -2973,19 +3008,20 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 }
                 stamp(l, 11, grp);
                 // KV streaming: the n selections' blocks resident (device-side, inside the graph)
-                qsa_kv_resolve(st, *g_, sel_ + (size_t) tb * cap_, step_ + tb * kStepCount, n, cap_, cs);
+                const int32_t* const attn_st = tree_rec_ ? d_tree_meta_->sel_step : step_;
+                qsa_kv_resolve(st, *g_, sel_ + (size_t) tb * cap_, attn_st + tb * kStepCount, n, cap_, cs);
                 stamp(l, 12, grp);
                 if (qbr) join(0);   // the query, for attention
                 const QsaAttnPools pools = qsa_attn_pools(st);
                 // STRATA_QSA_SPLIT_ATTN=1: the split tensor-core attention where it applies (int8 KV, sm_80+)
                 static const bool split_attn = [] { const char* v = std::getenv("STRATA_QSA_SPLIT_ATTN"); return v != nullptr && std::atoi(v) != 0; }();
                 if (!(split_attn && qsa_decode_attn_split(qcur_ + tb * NH * HD, pools, sel_ + (size_t) tb * cap_,
-                                                          step_ + tb * kStepCount, cap_, s,
+                                                          attn_st + tb * kStepCount, cap_, s,
                                                           attn_scratch_ + (size_t) tb * attn_scratch_floats_,
                                                           (uint64_t) n * (uint64_t) attn_scratch_floats_, attn_ + tb * NH * HD, n, cs)))
                 {
                 strata::dispatch::notef("qsa layer: decode attention batch kernels (split tensor-core attention off or declined) kv_rot=%ld", (long) st.kv_rot);
-                qsa_decode_attn_batch(qcur_ + tb * NH * HD, pools, sel_ + (size_t) tb * cap_, step_ + tb * kStepCount, cap_,
+                qsa_decode_attn_batch(qcur_ + tb * NH * HD, pools, sel_ + (size_t) tb * cap_, attn_st + tb * kStepCount, cap_,
                                       s, attn_scratch_ + (size_t) tb * attn_scratch_floats_, attn_ + tb * NH * HD, n, cs);
                 }
                 }
@@ -3707,6 +3743,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     } else if (use_bitplane && strata::kernels::vhead_bitplane_argmax(head_->bitplane(), xq_, HT, m_out_ + h0, cs,
                                                                                nf_dst, strata::kernels::kNonfiniteBlocks)) {
                         head_bitplane_used_ = true;
+                    } else if ([&] {
+                            static const int q6k_head_tc = [] { const char* e = std::getenv("STRATA_Q6K_HEAD_TC"); return (e && e[0]) ? std::atoi(e) : 0; }();
+                            static const int q6k_head_min_t = [] { const char* e = std::getenv("STRATA_Q6K_HEAD_MIN_T"); return (e && e[0]) ? std::atoi(e) : 2; }();
+                            return q6k_head_tc > 0 && HT >= q6k_head_min_t && HT <= 8 && head_->type() == 14 && (N % 256) == 0;
+                        }() && strata::kernels::dense_i8_tc_mmvq(head_->type(), head_->weights(), xq_, hl, (int) N, (int) n_vocab_, (int) HT, cs)) {
+                        // Q6_K LM head on INT8 Tensor Cores (zero extra VRAM)
                     } else if (g_mmvq_il() && strata::kernels::native_mmvq_il_supported(head_->type(), (int) HT, (int) n_vocab_)) {
                         if (HT >= 2) strata::kernels::native_q8_1_interleave(xq_, xil_, (int) N, (int) HT, cs);
                         strata::kernels::native_mmvq_il(head_->type(), head_->weights(), xq_, xil_, hl, (int) N,
@@ -4033,6 +4075,56 @@ bool Verifier::capture(int T, std::string& err) {
     return true;
 }
 
+bool Verifier::capture_tree(int T, std::string& err) {
+    if (T < 1 || T > strata::kernels::kTreeMaxT) { err = "verify: tree window size out of range"; return false; }
+    cudaGraphExec_t& exec_t = ar_off_ ? tree_exec_nr_[sel_long_][T] : tree_exec_[sel_long_][T];
+    if (exec_t != nullptr) return true;
+    const auto cap_t0 = std::chrono::steady_clock::now();
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    (void) strata::core::take_pending_cuda_error("the verify tree window's capture");
+#endif
+    if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
+        err = "verify: begin tree capture failed";
+        return false;
+    }
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    prio_forks_.clear();
+    prio_tails_.clear();
+#endif
+    tree_rec_ = true;
+    std::string rerr;
+    const bool ok = record_window(T, cs_, rerr);
+    tree_rec_ = false;
+    cudaGraph_t graph = nullptr;
+    const cudaError_t ce = cudaStreamEndCapture(cs_, &graph);
+    if (!ok) {
+        if (graph) cudaGraphDestroy(graph);
+        err = rerr;
+        return false;
+    }
+    if (ce != cudaSuccess) {
+        err = std::string("verify: end tree capture: ") + cudaGetErrorString(ce);
+        return false;
+    }
+    unsigned long long iflags = 0;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    if (graph_prio_on()) {
+        apply_node_priorities(graph, T);
+        iflags = cudaGraphInstantiateFlagUseNodePriority;
+    }
+#endif
+    const bool made = instantiate_evicting(exec_t, graph, {}, "verify: tree instantiate: ", err, T, iflags);
+    cudaGraphDestroy(graph);
+    if (!made) return false;
+    const cudaError_t ue = cudaGraphUpload(exec_t, cs_);
+    const cudaError_t us = cudaStreamSynchronize(cs_);
+    std::fprintf(stderr, "strata verify: captured the %d-token TREE window (upload %s, sync %s) in %.1f ms\n", T,
+                 cudaGetErrorString(ue), cudaGetErrorString(us),
+                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - cap_t0).count());
+    if (ue != cudaSuccess || us != cudaSuccess) (void) cudaGetLastError();
+    return true;
+}
+
 bool Verifier::capture_commit(std::string& err) {
     if (commit_exec_ != nullptr) return true;
     using namespace strata::kernels;
@@ -4223,6 +4315,73 @@ bool Verifier::capture_commit(std::string& err) {
     const bool made = instantiate_evicting(commit_exec_, graph, {}, "verify: commit instantiate: ", err, 0);
     cudaGraphDestroy(graph);
     return made;
+}
+
+void Verifier::stage_tree_inputs(int T, const int32_t* tokens, const int8_t* parent, int64_t pos0) {
+    using namespace strata::kernels;
+    const ModelGeometry& g = *g_;
+    const QsaShapes s = shapes_of(g);
+    VerifyTreeMeta meta{};
+    meta.T = T;
+    meta.pos0 = (int32_t) pos0;
+    for (int t = 0; t < kTreeMaxT; ++t) {
+        meta.parent[t] = -1;
+        meta.depth[t] = 0;
+        meta.gdn_save[t] = -1;
+        meta.gdn_load[t] = -1;
+    }
+    for (int t = 0; t < T; ++t) {
+        meta.parent[t] = parent[t];
+        meta.depth[t] = t == 0 ? 0 : (int8_t) (meta.depth[parent[t]] + 1);
+        int cur = t;
+        for (int d = (int) meta.depth[t]; d >= 0; --d) {
+            meta.path_node[t][d] = (int8_t) cur;
+            cur = cur > 0 ? (int) meta.parent[cur] : -1;
+        }
+        for (int j = 0; j < 3; ++j) {
+            const int d = (int) meta.depth[t] - 3 + j;
+            meta.gdn_anc[t][j] = (int8_t) (d >= 0 ? meta.path_node[t][d] : d);
+        }
+        for (int k = 0; k < 3; ++k) {
+            const int d = (int) meta.depth[t] - 9 + 3 * k;
+            meta.ple_tap[t][k] = (int8_t) (d >= 0 ? meta.path_node[t][d] : d);
+        }
+        for (int r = 0; r < 9; ++r) {
+            const int d = (int) meta.depth[t] + r + 1 - 9;
+            meta.ple_snap[t][r] = (int8_t) (d >= 0 ? meta.path_node[t][d] : d);
+        }
+        qsa_step_fill(meta.sel_step + t * kStepCount, pos0 + meta.depth[t], s);
+    }
+    int next_slot = 0;
+    for (int u = 0; u < T; ++u) {
+        bool need_save = false;
+        for (int t = u + 2; t < T; ++t) if (meta.parent[t] == u) { need_save = true; break; }
+        if (need_save) {
+            const int sl = next_slot++;
+            meta.gdn_save[u] = (int8_t) sl;
+            for (int t = u + 2; t < T; ++t) if (meta.parent[t] == u) meta.gdn_load[t] = (int8_t) sl;
+        }
+    }
+    *h_tree_meta_ = meta;
+    int32_t* const pk = h_pos_ + (size_t) max_t_ * g.n_head;
+    int32_t* const pi = pk + (size_t) max_t_ * g.n_head_kv;
+    for (int t = 0; t < T; ++t) {
+        h_tok_[t] = tokens[t];
+        qsa_step_fill(h_step_ + t * kStepCount, pos0 + t, s);
+        const int32_t pos_t = (int32_t) (pos0 + meta.depth[t]);
+        for (int64_t h = 0; h < g.n_head; ++h) h_pos_[t * g.n_head + h] = pos_t;
+        for (int64_t h = 0; h < g.n_head_kv; ++h) pk[t * g.n_head_kv + h] = pos_t;
+        for (int64_t h = 0; h < g.idx_q_heads; ++h) pi[t * g.idx_q_heads + h] = pos_t;
+    }
+    *(volatile uint32_t*) h_seq_ = 0;
+    *(volatile uint32_t*) h_flag_ = 0;
+    *(volatile uint32_t*) h_flagA_ = 0;
+    *(volatile uint32_t*) h_flagB_ = 0;
+    last_t_ = T;
+    last_pos0_ = pos0;
+    for (int t = 0; t < T; ++t) last_tokens_[t] = tokens[t];
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    strata_store_fence();
 }
 
 void Verifier::stage_inputs(int T, const int32_t* tokens, int64_t pos0) {
@@ -4498,6 +4657,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     using namespace strata::kernels;
     const OnDevice on_device(device_);
     last_batch_ = false;
+    last_tree_ = (tree_parent_ != nullptr);
     split_logits_materialized_ = false;
 #ifdef STRATA_WITH_LOOP
     // a cyclic split: which hop of the itinerary this call runs (the caller enters at the first)
@@ -4528,7 +4688,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     if (!pre) refresh_ar();
     // STRATA_SELECT_LONG: the select kernels this window's context pays off with (the same on every stage)
     sel_long_ = select_long_on() && pos0 + T >= select_long_at() ? 1 : 0;
-    if (!capture(T, err) || !capture_commit(err)) return false;
+    if ((tree_parent_ != nullptr ? !capture_tree(T, err) : !capture(T, err)) || !capture_commit(err)) return false;
     const bool chain = chain_overlap();
     if (chain) {   // capture the next stage's window here, on this thread, so the helper only stages and launches
         const OnDevice on_next(next_->device_);
@@ -4538,7 +4698,10 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     }
     VDBG("captured; staging\n");
     const Clock::time_point t0 = Clock::now();
-    if (!pre && !staged_) stage_inputs(T, tokens, pos0);
+    if (!pre && !staged_) {
+        if (tree_parent_ != nullptr) stage_tree_inputs(T, tokens, tree_parent_, pos0);
+        else stage_inputs(T, tokens, pos0);
+    }
     staged_ = false;
 #ifdef STRATA_WITH_LOOP
     const bool do_ple = ss.ple.ready() && ple_stage() && (cvis == nullptr || cvis->ple);
@@ -4547,12 +4710,32 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
 #endif
     uint32_t ple_rows[kVerifyLongT * PLE_N_HEADS];
     if (do_ple) {
-        int32_t prev[2] = {ss.ple_prev[0], ss.ple_prev[1]};
-        for (int t = 0; t < T; ++t) {
-            ngram_rows(&tokens[t], prev, 1, ss.ple.consts, ple_rows + t * PLE_N_HEADS);
-            prev[0] = prev[1];
-            prev[1] = tokens[t];
-            ss.ple.table->prefetch_rows(ple_rows + t * PLE_N_HEADS);
+        if (tree_parent_ != nullptr) {
+            for (int t = 0; t < T; ++t) {
+                const int p1_idx = tree_parent_[t];
+                const int p2_idx = p1_idx >= 0 ? tree_parent_[p1_idx] : -1;
+                int32_t prev[2];
+                if (p1_idx < 0) {
+                    prev[0] = ss.ple_prev[0];
+                    prev[1] = ss.ple_prev[1];
+                } else if (p2_idx < 0) {
+                    prev[0] = ss.ple_prev[1];
+                    prev[1] = tokens[p1_idx];
+                } else {
+                    prev[0] = tokens[p2_idx];
+                    prev[1] = tokens[p1_idx];
+                }
+                ngram_rows(&tokens[t], prev, 1, ss.ple.consts, ple_rows + t * PLE_N_HEADS);
+                ss.ple.table->prefetch_rows(ple_rows + t * PLE_N_HEADS);
+            }
+        } else {
+            int32_t prev[2] = {ss.ple_prev[0], ss.ple_prev[1]};
+            for (int t = 0; t < T; ++t) {
+                ngram_rows(&tokens[t], prev, 1, ss.ple.consts, ple_rows + t * PLE_N_HEADS);
+                prev[0] = prev[1];
+                prev[1] = tokens[t];
+                ss.ple.table->prefetch_rows(ple_rows + t * PLE_N_HEADS);
+            }
         }
     }
 #if defined(STRATA_VERIFY_HGL)
@@ -4560,7 +4743,9 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
 #endif
     const bool test_stall = g_test_stall > 0 && windows + 1 == g_test_stall;   // #267 test hook (off: false)
     bool flag_raised = false;   // the PLE flag went up before the launch (early_ple_flag_mode)
-    bool& graph_launched = ar_off_ ? launched_nr_[sel_long_][T] : launched_[sel_long_][T];
+    bool& graph_launched = tree_parent_ != nullptr
+        ? (ar_off_ ? tree_launched_nr_[sel_long_][T] : tree_launched_[sel_long_][T])
+        : (ar_off_ ? launched_nr_[sel_long_][T] : launched_[sel_long_][T]);
     if (!pre && ar_on() && !test_stall && (early_ple_flag_mode() == 1 || (early_ple_flag_mode() == 2 && !graph_launched))) {
         if (do_ple) {
             const Clock::time_point tp = Clock::now();
@@ -4625,14 +4810,17 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
                 }
             });
         }
-        const int G_launch = groups_[T] > 0 ? groups_[T] : 1;
+        const int G_launch = tree_parent_ != nullptr ? 1 : (groups_[T] > 0 ? groups_[T] : 1);
         if (peer_ != nullptr && peer_->valid() && peer_autonomous_) {
             if (!peer_->launch_window(parity_, lb_, le_, T, (int) ss_->k, 1, G_launch)) {
                 err = "verify: peer autonomous window launch failed";
                 return false;
             }
         }
-        launch_o.emplace(ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T], cs_, device_, threaded_launch,
+        cudaGraphExec_t launch_exec = tree_parent_ != nullptr
+            ? (ar_off_ ? tree_exec_nr_[sel_long_][T] : tree_exec_[sel_long_][T])
+            : (ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T]);
+        launch_o.emplace(launch_exec, cs_, device_, threaded_launch,
                          [this] { (void) release_gpu_waits(5000); });
         const cudaError_t le = launch_o->status();
         if (probe_this) {
@@ -4644,14 +4832,17 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         }
 #else
         strata::dispatch::Stats::get().graph_launch(T, ar_on() ? 0 : 1);
-        const int G_launch = groups_[T] > 0 ? groups_[T] : 1;
+        const int G_launch = tree_parent_ != nullptr ? 1 : (groups_[T] > 0 ? groups_[T] : 1);
         if (peer_ != nullptr && peer_->valid() && peer_autonomous_) {
             if (!peer_->launch_window(parity_, lb_, le_, T, (int) ss_->k, 1, G_launch)) {
                 err = "verify: peer autonomous window launch failed";
                 return false;
             }
         }
-        const cudaError_t le = cudaGraphLaunch(ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T], cs_);
+        cudaGraphExec_t launch_exec = tree_parent_ != nullptr
+            ? (ar_off_ ? tree_exec_nr_[sel_long_][T] : tree_exec_[sel_long_][T])
+            : (ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T]);
+        const cudaError_t le = cudaGraphLaunch(launch_exec, cs_);
 #endif
         trace_ev("LAUNCHED", -1, -1, (int64_t) le);
         graph_launched = true;
@@ -4689,7 +4880,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     }
     volatile uint32_t* const seq = h_seq_;
     volatile uint32_t* const flag = h_flag_;
-    const int G = groups_[T] > 0 ? groups_[T] : 1;
+    const int G = tree_parent_ != nullptr ? 1 : (groups_[T] > 0 ? groups_[T] : 1);
     const int gtb[2] = {0, (T + 1) / 2}, gte[2] = {G == 2 ? (T + 1) / 2 : T, T};
 #ifdef STRATA_WITH_LOOP
     const auto run_plan = cvis != nullptr ? cvis->steps
@@ -5123,7 +5314,7 @@ void Verifier::set_plan_slot(int grp) {
     sink_.ptr2 = sink_.ptr + cap;
     sink_.start2 = base + ptr_off + 4 * cap;
     sink_.dst2 = (unsigned long long*) (base + dst2_off_);
-    const int G = last_batch_ ? 1 : (groups_[last_t_] > 0 ? groups_[last_t_] : 1);
+    const int G = (last_batch_ || last_tree_) ? 1 : (groups_[last_t_] > 0 ? groups_[last_t_] : 1);
     const int64_t per = G == 2 ? kStagingBlobs / 2 : kStagingBlobs;
     sink_.staging = (unsigned long long) (staging_ + (size_t) (grp * per) * strata::kernels::cpu::expert_layout().max_blob);
     sink_.device_hits_only = !last_batch_ && device_hits_active();
@@ -5297,6 +5488,87 @@ bool Verifier::window_logprobs(const int32_t* targets, int T, int64_t pos0, int3
 
 namespace { bool g_commit_async = false; }
 void Verifier::set_commit_async(bool on) { g_commit_async = on && std::getenv("STRATA_COMMIT_SYNC") == nullptr; }
+
+bool Verifier::run_tree(int T, const int32_t* tokens, const int8_t* parent, int64_t pos0, PoolMultiFn pool, void* user,
+                        int32_t* out, std::string& err) {
+    if (T < 1 || T > strata::kernels::kTreeMaxT || parent == nullptr || parent[0] != -1) {
+        err = "verify: invalid tree window arguments";
+        return false;
+    }
+    if (next_ != nullptr || lb_ > 0) {
+        err = "verify: tree window requires single-stage verifier";
+        return false;
+    }
+    tree_parent_ = parent;
+    const bool ok = run(T, tokens, pos0, pool, user, out, err);
+    tree_parent_ = nullptr;
+    return ok;
+}
+
+bool Verifier::compact_tree_rows(const int* win_rows, int n_keep, std::string& err) {
+    using namespace strata::kernels;
+    if (n_keep <= 1) return true;
+    if (n_keep > last_t_ || n_keep > kTreeMaxT) { err = "verify: compact_tree_rows count out of range"; return false; }
+    bool need = false;
+    for (int i = 0; i < n_keep; ++i) {
+        if (win_rows[i] < i || win_rows[i] >= last_t_) { err = "verify: invalid win_rows"; return false; }
+        if (win_rows[i] != i) need = true;
+    }
+    if (!need) return true;
+    const OnDevice on_device(device_);
+    const ModelGeometry& g = *g_;
+    SessionState& ss = *ss_;
+    const QsaShapes s = shapes_of(g);
+    const int64_t MT = max_t_;
+    const int64_t C = g.ssm_conv_channels;
+    const int64_t HV = g.ssm_v_heads;
+    const int64_t ID = g.idx_key_dim;
+    const int64_t N = g.n_embd;
+    const int64_t HS = (int64_t) NG_HIST * NG_HC_DIM;
+    TreeCompactMap map{};
+    map.n_keep = n_keep;
+    for (int i = 0; i < n_keep; ++i) map.src[i] = win_rows[i];
+    int nG = 0, nQ = 0;
+    for (int64_t l = lb_; l < le_; ++l) {
+        if (is_qsa_layer(g, l)) ++nQ;
+        else ++nG;
+    }
+    compact_f32_rows_batched(qkv_L_, nG, MT * C, C, map, cs_);
+    compact_f32_rows_batched(h_L_, nG, MT * C, C, map, cs_);
+    compact_f32_rows_batched(gate_L_, nG, MT * HV, HV, map, cs_);
+    compact_f32_rows_batched(beta_L_, nG, MT * HV, HV, map, cs_);
+    compact_f32_rows_batched(idx_raw_L_, nQ, MT * ID, ID, map, cs_);
+    if (ss.ple.ready() && ple_stage() && win_rows[n_keep - 1] != n_keep - 1) {
+        const cudaError_t ce = cudaMemcpyAsync(
+            hist_snap_ + (size_t) (n_keep - 1) * (size_t) HS,
+            hist_snap_ + (size_t) win_rows[n_keep - 1] * (size_t) HS,
+            (size_t) HS * sizeof(float), cudaMemcpyDeviceToDevice, cs_);
+        if (ce != cudaSuccess) { err = std::string("verify: compact ple snap: ") + cudaGetErrorString(ce); return false; }
+    }
+    if (tap_on_ && tap_dev_ != nullptr && !tap_layers_.empty()) {
+        const int64_t tap_row = (int64_t) tap_layers_.size() * N;
+        compact_f32_rows_batched(tap_dev_, 1, MT * tap_row, tap_row, map, cs_);
+    }
+    int qi = 0;
+    for (int64_t l = lb_; l < le_; ++l) {
+        if (!is_qsa_layer(g, l)) continue;
+        const QsaState& st = ss.qsa_states[qi++];
+        int kv_kind = 0;
+        void* kb = st.k_pool;
+        void* vb = st.v_pool;
+        uint16_t* ks = nullptr;
+        uint16_t* vs = nullptr;
+        if (st.kv_hybrid) { kv_kind = 3; kb = st.k_q; vb = st.v_q4; ks = st.k_scale; }
+        else if (st.kv_q4) { kv_kind = 2; kb = st.k_q4; vb = st.v_q4; }
+        else if (st.kv_int8) { kv_kind = 1; kb = st.k_q; vb = st.v_q; ks = st.k_scale; vs = st.v_scale; }
+        compact_qsa_kv_cells(kv_kind, kb, vb, ks, vs, st.page_table, st.host,
+                             last_pos0_, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size, map, cs_);
+    }
+    int32_t kept_tok[kTreeMaxT];
+    for (int i = 0; i < n_keep; ++i) kept_tok[i] = last_tokens_[win_rows[i]];
+    for (int i = 0; i < n_keep; ++i) last_tokens_[i] = kept_tok[i];
+    return true;
+}
 
 bool Verifier::commit(int n_keep, std::string& err) {
 #if defined(STRATA_GPU_METAL)
@@ -5904,6 +6176,16 @@ bool Verifier::drop_window_graphs(int& dropped, std::string& err) {
                     ++dropped;
                 }
             launched_[s][t] = launched_nr_[s][t] = false;   // the next graph of that size is a cold first launch again
+        }
+    for (int s = 0; s < 2; ++s)
+        for (int t = 0; t <= strata::kernels::kTreeMaxT; ++t) {
+            for (cudaGraphExec_t* e : {&tree_exec_[s][t], &tree_exec_nr_[s][t]})
+                if (*e != nullptr) {
+                    (void) cudaGraphExecDestroy(*e);
+                    *e = nullptr;
+                    ++dropped;
+                }
+            tree_launched_[s][t] = tree_launched_nr_[s][t] = false;
         }
 #ifdef STRATA_WITH_LOOP
     for (size_t v = 0; v < cyc_graphs_.size(); ++v) drop_bank(cyc_graphs_[v], (int) v != cyc_loaded_);

@@ -3889,7 +3889,12 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
     // Clean-room MIT coalesced INT8 Tensor Core path (sm_80+: RTX 3090 & RTX 5090):
     // Evaluates T >= min_t (default 3; STRATA_DENSE_I8_TC=0 disables; STRATA_DENSE_I8_TC_MIN_T overrides)
     // up to T=16 in a single coalesced smem-staged weight pass using mma.m16n8k32/k16.
-    if (n_out >= 256 && ncols >= dense_i8_tc_min_t() && ncols <= 64 &&
+    static const int q8_t8_min_t = [] {
+        const char* e = std::getenv("STRATA_Q8_T8_TC");
+        return (e && std::atoi(e) != 0) ? 4 : 99;
+    }();
+    const int eff_min_t = (ggml_type == 8 && n_out >= 1024 && (n_in % 256) == 0) ? std::min(dense_i8_tc_min_t(), q8_t8_min_t) : dense_i8_tc_min_t();
+    if (n_out >= 256 && ncols >= eff_min_t && ncols <= 64 &&
         dense_i8_tc_type_ok(ggml_type) && dense_i8_tc_decode_enabled()) {
         if (dense_i8_tc_mmvq(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream)) {
             strata::dispatch::kernel(strata::dispatch::kDense, 30, ggml_type, n_in, n_out, ncols);

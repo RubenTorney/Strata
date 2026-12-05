@@ -15,6 +15,7 @@
 #pragma once
 
 #include "strata/kernels/window_limits.hpp"
+#include "strata/kernels/kv_stream.hpp"
 
 #include <cstdint>
 
@@ -264,5 +265,49 @@ void window_ids(int32_t* steps, int n, int window, int32_t* ids, int64_t ids_str
 /// selects exactly what window_ids selects.  CUDA / HIP only.
 void window_ids_floor(int32_t* steps, int n, int window, int32_t* ids, int64_t ids_stride, const int32_t* floor_cell,
                       void* stream);
+
+
+// ---- Lossless Tree-Verify kernels (T <= 8, arbitrary prefix-closed tree topology) ----
+inline constexpr int kTreeMaxT = 8;
+inline constexpr int kTreeMaxSlots = 3;
+
+struct VerifyTreeMeta {
+    int32_t T;
+    int32_t pos0;
+    int8_t  depth[kTreeMaxT];
+    int8_t  parent[kTreeMaxT];
+    int8_t  gdn_anc[kTreeMaxT][3];
+    int8_t  gdn_save[kTreeMaxT];
+    int8_t  gdn_load[kTreeMaxT];
+    int8_t  ple_tap[kTreeMaxT][3];
+    int8_t  ple_snap[kTreeMaxT][9];
+    int8_t  path_node[kTreeMaxT][kTreeMaxT];
+    int32_t sel_step[kTreeMaxT * 4];
+};
+static_assert(sizeof(VerifyTreeMeta) % 4 == 0, "VerifyTreeMeta must be 4-byte aligned");
+
+struct TreeCompactMap {
+    int32_t n_keep;
+    int32_t src[kTreeMaxT];
+};
+
+void gdn_conv_l2_tree_multi(const float* conv_hist, const float* qkv, const float* w_conv, float* h_out,
+                            int conv_channels, int qk_heads, float eps, int n_tok,
+                            const int8_t* gdn_anc, void* stream);
+
+void gdn_step_tree_norm_multi(float* state, const float* h, int conv_channels, const float* gate, const float* beta,
+                              const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, int n_tok,
+                              const int8_t* save_slot, const int8_t* load_slot, void* stream, void* xq_out = nullptr);
+
+void qsa_tree_remap_sel(int32_t* sel, int64_t cap, const VerifyTreeMeta* meta, int n_tok, void* stream);
+
+void compact_f32_rows_batched(float* base, int n_layers, int64_t layer_stride_floats, int64_t row_floats,
+                              TreeCompactMap map, void* stream);
+
+void compact_qsa_kv_cells(int kv_kind, // 0=fp16, 1=int8, 2=q4, 3=hybrid(k8v4)
+                          void* k_buf, void* v_buf, uint16_t* k_scale, uint16_t* v_scale,
+                          const int32_t* page_table, KvHostPools host,
+                          int64_t pos0, int kv_heads, int head_dim, int page_size,
+                          TreeCompactMap map, void* stream);
 
 }  // namespace strata::kernels

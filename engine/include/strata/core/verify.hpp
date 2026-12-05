@@ -131,6 +131,13 @@ public:
     /// One window: `tokens[0..T)` at positions pos0.., the pool served per layer; `out[t]` = argmax after token t.
     /// The PLE rows are gathered here from `ss.ple_prev` and the tokens.  Captures the T-token graph on first use.
     bool run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool, void* user, int32_t* out, std::string& err);
+    /// Lossless arbitrary-tree verify (T <= kTreeMaxT, parent[0] = -1, 0 <= parent[t] < t in DFS preorder).
+    /// One captured CUDA graph per T handles any topology via VerifyTreeMeta; out[t] = argmax after node t.
+    bool run_tree(int T, const int32_t* tokens, const int8_t* parent, int64_t pos0, PoolMultiFn pool, void* user,
+                  int32_t* out, std::string& err);
+    /// Compacts a non-contiguous winning branch win_rows[0..n_keep-1] into rows 0..n_keep-1 (GDN buffers, PLE snap,
+    /// QSA indexer raw keys, QSA KV cache cells, DFlash2 taps, and last_tokens_) right before commit(n_keep).
+    bool compact_tree_rows(const int* win_rows, int n_keep, std::string& err);
     /// --lookup-max-t: capture the T-token window graph now instead of on first use.  false with `no_vram` set: the
     /// graph found no VRAM - nothing else changed, and a smaller window can run instead.  A layer split's stages
     /// keep the capture on first use (true, nothing done).
@@ -515,6 +522,18 @@ public:
 private:
     RemoteExpertOpt* remote_opt_ = nullptr;
     bool capture(int T, std::string& err);
+    bool capture_tree(int T, std::string& err);
+    void stage_tree_inputs(int T, const int32_t* tokens, const int8_t* parent, int64_t pos0);
+    bool tree_rec_ = false;
+    bool last_tree_ = false;
+    const int8_t* tree_parent_ = nullptr;
+    strata::kernels::VerifyTreeMeta* h_tree_meta_ = nullptr;
+    strata::kernels::VerifyTreeMeta* m_tree_meta_ = nullptr;
+    strata::kernels::VerifyTreeMeta* d_tree_meta_ = nullptr;
+    cudaGraphExec_t tree_exec_[2][strata::kernels::kTreeMaxT + 1] = {};
+    cudaGraphExec_t tree_exec_nr_[2][strata::kernels::kTreeMaxT + 1] = {};
+    bool tree_launched_[2][strata::kernels::kTreeMaxT + 1] = {};
+    bool tree_launched_nr_[2][strata::kernels::kTreeMaxT + 1] = {};
     // batch windows (see init_slots)
     std::vector<SessionState*> slots_;
     bool batch_rec_ = false;               ///< record_window is capturing a batch window

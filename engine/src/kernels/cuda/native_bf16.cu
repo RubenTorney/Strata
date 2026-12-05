@@ -537,6 +537,10 @@ __global__ void bf16_f32_mmvf_multi_aux_cta_kernel(const float* __restrict__ x, 
 }
 #endif   // STRATA_Q4_OPT
 
+static bool launch_bf16_tc_aux_t8(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy,
+                                  const uint16_t* w_aux, float* y_aux, int64_t ldy_aux,
+                                  int n_in, int n_out, int n_tok, cudaStream_t st);
+
 bool bf16_gemv_fp32_mmvf_multi_aux(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy,
                                    int64_t n_in, int64_t n_out, int n_tok, const uint16_t* w_aux, float* y_aux,
                                    int64_t ldy_aux, void* stream) {
@@ -578,6 +582,16 @@ bool bf16_gemv_fp32_mmvf_multi_aux(const float* x, int64_t ldx, const uint16_t* 
         return true;
     }
 #endif
+    // Optional SM80+ BF16 Tensor Core fused router + aux for T=2..8 (STRATA_BF16_TC_T8=min_t)
+    {
+        static const int tc_t8 = [] { const char* e = std::getenv("STRATA_BF16_TC_T8"); return (e && e[0]) ? std::atoi(e) : 0; }();
+        if (tc_t8 > 0 && n_tok >= tc_t8 && n_tok <= 8 && n_out >= 64 && (n_out % 16) == 0 &&
+            n_in >= 1024 && (n_in % 64) == 0 && (ldx & 1) == 0 &&
+            x != nullptr && w != nullptr && y != nullptr && w_aux != nullptr && y_aux != nullptr &&
+            (reinterpret_cast<uintptr_t>(x) & 7u) == 0 &&
+            launch_bf16_tc_aux_t8(x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, (int) n_in, (int) n_out, n_tok, (cudaStream_t) stream))
+            return true;
+    }
     // exactly the conditions under which both calls would take the rows / multi kernels at the same block size
     if (!rows || n_out < 64 || n_tok < 2 || n_tok > 8 || n_in <= 0 || (n_in & 1) != 0 || (ldx & 1) != 0 || x == nullptr ||
         w == nullptr || y == nullptr || w_aux == nullptr || y_aux == nullptr || (reinterpret_cast<uintptr_t>(x) & 7u) != 0)
@@ -838,6 +852,128 @@ __global__ void __launch_bounds__(128) bf16_gemm_tc_ksplit_kernel(
 #endif
 }
 
+
+__global__ void bf16_zero_rows_aux_kernel(float* __restrict__ y, int64_t ldy, int n_out,
+                                          float* __restrict__ y_aux, int64_t ldy_aux, int n_tok) {
+    const int idx = (int) (blockIdx.x * blockDim.x + threadIdx.x);
+    if (idx < n_tok * n_out) {
+        const int t = idx / n_out;
+        const int c = idx - t * n_out;
+        y[(size_t) t * (size_t) ldy + (size_t) c] = 0.0f;
+    } else if (idx < n_tok * n_out + n_tok) {
+        const int t = idx - n_tok * n_out;
+        y_aux[(size_t) t * (size_t) ldy_aux] = 0.0f;
+    }
+}
+
+template <int KS>
+__global__ void __launch_bounds__(128) bf16_gemm_tc_ksplit_aux_t8_kernel(
+    const float* __restrict__ x, int64_t ldx,
+    const uint16_t* __restrict__ w, float* __restrict__ y, int64_t ldy,
+    const uint16_t* __restrict__ w_aux, float* __restrict__ y_aux, int64_t ldy_aux,
+    int n_in, int n_out, int T) {
+#if STRATA_BF16_TC_SM80
+    constexpr int MAX_T = 8;
+    const int tid = (int) threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int g = lane >> 2;
+    const int tig = lane & 3;
+    const int n_blocks_main = (n_out + 15) / 16;
+    const bool is_aux = ((int) blockIdx.x == n_blocks_main);
+    const int r_base = is_aux ? 0 : (int) blockIdx.x * 16;
+    const int ks = (int) blockIdx.y;
+
+    const int chunks = n_in / 64;
+    const int c_per = (chunks + KS - 1) / KS;
+    const int k_start = ks * c_per * 64;
+    const int k_end = min(n_in, (ks + 1) * c_per * 64);
+    if (k_start >= k_end) return;
+
+    const int r0 = r_base + g;
+    const int r1 = r_base + 8 + g;
+    const bool v0 = is_aux ? (g == 0) : (r0 < n_out);
+    const bool v1 = is_aux ? false    : (r1 < n_out);
+
+    __shared__ alignas(16) uint16_t s_x[MAX_T][64];
+    __shared__ float s_red[4][16][MAX_T];
+
+    float acc[4] = {0.f, 0.f, 0.f, 0.f};
+    const uint16_t* wr0 = is_aux ? w_aux : (w + (size_t) (v0 ? r0 : 0) * (size_t) n_in);
+    const uint16_t* wr1 = is_aux ? w_aux : (w + (size_t) (v1 ? r1 : 0) * (size_t) n_in);
+
+    for (int k0 = k_start; k0 < k_end; k0 += 64) {
+        const int total_pairs = MAX_T * 32;
+        for (int idx = tid; idx < total_pairs; idx += 128) {
+            const int t_loc = idx >> 5;
+            const int k_pair = (idx & 31) * 2;
+            if (t_loc < T && k0 + k_pair < n_in) {
+                const float2 xv = *reinterpret_cast<const float2*>(x + (size_t) t_loc * (size_t) ldx + k0 + k_pair);
+                s_x[t_loc][k_pair] = f32_to_bf16_rn_tc(xv.x);
+                s_x[t_loc][k_pair + 1] = f32_to_bf16_rn_tc(xv.y);
+            } else {
+                s_x[t_loc][k_pair] = 0;
+                s_x[t_loc][k_pair + 1] = 0;
+            }
+        }
+        __syncthreads();
+        const int ks_off = k0 + warp * 16;
+        if (ks_off < k_end) {
+            uint32_t a0 = 0u, a1 = 0u, a2 = 0u, a3 = 0u;
+            if (v0) {
+                a0 = *reinterpret_cast<const uint32_t*>(wr0 + ks_off + tig * 2);
+                a2 = *reinterpret_cast<const uint32_t*>(wr0 + ks_off + 8 + tig * 2);
+            }
+            if (v1) {
+                a1 = *reinterpret_cast<const uint32_t*>(wr1 + ks_off + tig * 2);
+                a3 = *reinterpret_cast<const uint32_t*>(wr1 + ks_off + 8 + tig * 2);
+            }
+            const int xoff = warp * 16 + tig * 2;
+            const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&s_x[g][xoff]);
+            const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&s_x[g][xoff + 8]);
+            asm volatile(
+                "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+                : "+f"(acc[0]), "+f"(acc[1]), "+f"(acc[2]), "+f"(acc[3])
+                : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+        }
+        __syncthreads();
+    }
+    const int t0 = 2 * tig;
+    s_red[warp][g][t0] = acc[0];
+    s_red[warp][g][t0 + 1] = acc[1];
+    s_red[warp][8 + g][t0] = acc[2];
+    s_red[warp][8 + g][t0 + 1] = acc[3];
+    __syncthreads();
+
+    if (is_aux) {
+        if (tid < T) {
+            const float sum = s_red[0][0][tid] + s_red[1][0][tid] + s_red[2][0][tid] + s_red[3][0][tid];
+            atomicAdd(&y_aux[(size_t) tid * (size_t) ldy_aux], sum);
+        }
+    } else {
+        for (int idx = tid; idx < 16 * MAX_T; idx += 128) {
+            const int r_loc = idx >> 3;
+            const int t_loc = idx & 7;
+            const int r_glob = r_base + r_loc;
+            if (r_glob < n_out && t_loc < T) {
+                const float sum = s_red[0][r_loc][t_loc] + s_red[1][r_loc][t_loc] +
+                                  s_red[2][r_loc][t_loc] + s_red[3][r_loc][t_loc];
+                atomicAdd(&y[(size_t) t_loc * (size_t) ldy + (size_t) r_glob], sum);
+            }
+        }
+    }
+#else
+    (void) x; (void) ldx; (void) w; (void) y; (void) ldy; (void) w_aux; (void) y_aux; (void) ldy_aux;
+    (void) n_in; (void) n_out; (void) T;
+#endif
+}
+
+static int bf16_tc_t8_min_t() {
+    static const int v = [] { const char* e = std::getenv("STRATA_BF16_TC_T8"); return (e && e[0]) ? std::atoi(e) : 0; }();
+    return v;
+}
+
 static bool bf16_tc_enabled() {
 #if defined(__HIPCC__)
     return false;
@@ -859,10 +995,31 @@ static bool bf16_tc_enabled() {
 #endif
 }
 
+static bool launch_bf16_tc_aux_t8(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy,
+                                  const uint16_t* w_aux, float* y_aux, int64_t ldy_aux,
+                                  int n_in, int n_out, int n_tok, cudaStream_t st) {
+#if !defined(__HIPCC__)
+    if (!bf16_tc_enabled()) return false;
+    constexpr int KS = 4;
+    const unsigned z_blocks = (unsigned) ((n_tok * n_out + n_tok + 255) / 256);
+    bf16_zero_rows_aux_kernel<<<z_blocks, 256, 0, st>>>(y, ldy, n_out, y_aux, ldy_aux, n_tok);
+    const dim3 gk((unsigned) ((n_out + 15) / 16 + 1), (unsigned) KS, 1u);
+    bf16_gemm_tc_ksplit_aux_t8_kernel<KS><<<gk, 128, 0, st>>>(
+        x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, n_in, n_out, n_tok);
+    return cudaGetLastError() == cudaSuccess;
+#else
+    (void) x; (void) ldx; (void) w; (void) y; (void) ldy; (void) w_aux; (void) y_aux; (void) ldy_aux;
+    (void) n_in; (void) n_out; (void) n_tok; (void) st;
+    return false;
+#endif
+}
+
 void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy,
                                int64_t n_in, int64_t n_out, int n_tok, void* stream) {
     if (n_tok == 1 && ldy >= n_out) { bf16_gemv_fp32_mmvf(x, w, y, n_in, n_out, stream); return; }
-    if (n_tok >= 9 && n_tok <= 64 && (n_in % 64) == 0 && (n_out % 16) == 0 && n_out >= 64 &&
+    const int tc_t8 = bf16_tc_t8_min_t();
+    if (((n_tok >= 9 && n_tok <= 64) || (tc_t8 > 0 && n_tok >= tc_t8 && n_tok <= 8)) &&
+        (n_in % 64) == 0 && (n_out % 16) == 0 && n_out >= 64 &&
         (reinterpret_cast<uintptr_t>(x) & 7u) == 0 && (ldx & 1) == 0 && bf16_tc_enabled()) {
         const cudaStream_t st_tc = (cudaStream_t) stream;
         const unsigned g_tc = (unsigned) ((n_out + 15) / 16);
@@ -876,7 +1033,8 @@ void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, f
             bf16_zero_rows_kernel<<<z_blocks, 256, 0, st_tc>>>(y, ldy, (int) n_out, n_tok);
             const unsigned gz = (unsigned) ((n_tok + 31) / 32);
             const dim3 gk(g_tc, (unsigned) KS, gz);
-            if (n_tok <= 16) bf16_gemm_tc_ksplit_kernel<2, KS><<<gk, 128, 0, st_tc>>>(x, ldx, w, y, ldy, (int) n_in, (int) n_out, n_tok);
+            if (n_tok <= 8) bf16_gemm_tc_ksplit_kernel<1, KS><<<gk, 128, 0, st_tc>>>(x, ldx, w, y, ldy, (int) n_in, (int) n_out, n_tok);
+            else if (n_tok <= 16) bf16_gemm_tc_ksplit_kernel<2, KS><<<gk, 128, 0, st_tc>>>(x, ldx, w, y, ldy, (int) n_in, (int) n_out, n_tok);
             else if (n_tok <= 24) bf16_gemm_tc_ksplit_kernel<3, KS><<<gk, 128, 0, st_tc>>>(x, ldx, w, y, ldy, (int) n_in, (int) n_out, n_tok);
             else bf16_gemm_tc_ksplit_kernel<4, KS><<<gk, 128, 0, st_tc>>>(x, ldx, w, y, ldy, (int) n_in, (int) n_out, n_tok);
         } else {
@@ -884,7 +1042,8 @@ void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, f
                 const int nt = (n_tok - t0) < 32 ? (n_tok - t0) : 32;
                 const float* xp = x + (size_t) t0 * (size_t) ldx;
                 float* yp = y + (size_t) t0 * (size_t) ldy;
-                if (nt <= 16) bf16_gemm_tc_kernel<2><<<g_tc, 128, 0, st_tc>>>(xp, ldx, w, yp, ldy, (int) n_in, (int) n_out, nt);
+                if (nt <= 8) bf16_gemm_tc_kernel<1><<<g_tc, 128, 0, st_tc>>>(xp, ldx, w, yp, ldy, (int) n_in, (int) n_out, nt);
+                else if (nt <= 16) bf16_gemm_tc_kernel<2><<<g_tc, 128, 0, st_tc>>>(xp, ldx, w, yp, ldy, (int) n_in, (int) n_out, nt);
                 else if (nt <= 24) bf16_gemm_tc_kernel<3><<<g_tc, 128, 0, st_tc>>>(xp, ldx, w, yp, ldy, (int) n_in, (int) n_out, nt);
                 else bf16_gemm_tc_kernel<4><<<g_tc, 128, 0, st_tc>>>(xp, ldx, w, yp, ldy, (int) n_in, (int) n_out, nt);
             }

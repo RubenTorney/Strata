@@ -2630,4 +2630,253 @@ bool pdl_launch_ok(const void* kernel, cudaStream_t stream) {
 }
 #endif
 
+
+// ---- Lossless Tree-Verify kernels (T <= 8, arbitrary prefix-closed tree topology) ----
+namespace {
+
+__global__ void __launch_bounds__(S) gdn_conv_l2_tree_kernel(const float* __restrict__ hist, const float* __restrict__ qkv,
+                                                             const float* __restrict__ w, float* __restrict__ h,
+                                                             int C, int qk_heads, float eps,
+                                                             const int8_t* __restrict__ gdn_anc) {
+    __shared__ float part[S / 32];
+    const int t = blockIdx.y;
+    const int c = blockIdx.x * S + threadIdx.x;
+    float win[3];
+#pragma unroll
+    for (int j = 0; j < 3; ++j) {
+        const int idx = (int) gdn_anc[t * 3 + j];
+        win[j] = idx < 0 ? hist[c * 3 + (3 + idx)] : qkv[(size_t) idx * C + c];
+    }
+    const float v0 = win[0], v1 = win[1], v2 = win[2], x = qkv[(size_t) t * C + c];
+    float sum = v0 * w[c * 4] + v1 * w[c * 4 + 1] + v2 * w[c * 4 + 2] + x * w[c * 4 + 3];
+    float y = sum / (1.0f + __expf(-sum));
+    if ((int) blockIdx.x < qk_heads) {
+        float sq = y * y;
+        for (int o = 16; o > 0; o >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, o);
+        if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = sq;
+        __syncthreads();
+        const float ss = part[0] + part[1] + part[2] + part[3];
+        y *= rsqrtf(ss + eps);
+    }
+    h[(size_t) t * C + c] = y;
+}
+
+constexpr int TREE_GS_COLS = 16;
+__global__ void __launch_bounds__(TREE_GS_COLS * RG) gdn_step_tree_split_kernel(
+        float* __restrict__ state, const float* __restrict__ hbuf, int C,
+        const float* __restrict__ gate, const float* __restrict__ beta,
+        float* __restrict__ y, int h_k, int h_v, int T,
+        const int8_t* __restrict__ save_slot, const int8_t* __restrict__ load_slot) {
+    __shared__ float sk[S], sq[S];
+    __shared__ float red[RG][TREE_GS_COLS];
+    __shared__ float saved[kTreeMaxSlots][RPG][TREE_GS_COLS * RG];
+    const int head = blockIdx.x;
+    const int c0 = blockIdx.y * TREE_GS_COLS;
+    const int lc = threadIdx.x;
+    const int col = c0 + lc;
+    const int rg = threadIdx.y;
+    const int tid = rg * TREE_GS_COLS + lc; // 0..63
+    const int qh = STRATA_GDN_QH(head, h_k, h_v);
+    const int qk = S * h_k;
+    const int value_dim = S * h_v;
+    float s[RPG];
+    float* base = state + ((size_t) (rg * RPG) * h_v + head) * S + col;
+    const size_t row_stride = (size_t) h_v * S;
+#pragma unroll
+    for (int r = 0; r < RPG; ++r) s[r] = base[r * row_stride];
+    for (int t = 0; t < T; ++t) {
+        const int ld = (int) load_slot[t];
+        if (ld >= 0) {
+#pragma unroll
+            for (int r = 0; r < RPG; ++r) s[r] = saved[ld][r][tid];
+        }
+        const float* ht = hbuf + (size_t) t * C;
+        __syncthreads();
+        sk[tid]      = ht[qk + qh * S + tid];
+        sk[tid + 64] = ht[qk + qh * S + tid + 64];
+        sq[tid]      = ht[qh * S + tid];
+        sq[tid + 64] = ht[qh * S + tid + 64];
+        __syncthreads();
+        const float g = __expf(gate[(size_t) t * h_v + head]);
+        float kv = 0.0f;
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) kv = fmaf(s[r], sk[rg * RPG + r], kv);
+        red[rg][lc] = kv;
+        __syncthreads();
+        const float kv_col = red[0][lc] + red[1][lc] + red[2][lc] + red[3][lc];
+        const float delta = (ht[2 * qk + head * S + col] - g * kv_col) * beta[(size_t) t * h_v + head];
+        float o = 0.0f;
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) {
+            s[r] = fmaf(g, s[r], sk[rg * RPG + r] * delta);
+            o = fmaf(s[r], sq[rg * RPG + r], o);
+        }
+        __syncthreads();
+        red[rg][lc] = o;
+        __syncthreads();
+        if (rg == 0)
+            y[(size_t) t * value_dim + head * S + col] =
+                (red[0][lc] + red[1][lc] + red[2][lc] + red[3][lc]) * rsqrtf((float) S);
+        const int sv = (int) save_slot[t];
+        if (sv >= 0) {
+#pragma unroll
+            for (int r = 0; r < RPG; ++r) saved[sv][r][tid] = s[r];
+        }
+    }
+}
+
+__global__ void qsa_tree_remap_sel_kernel(int32_t* __restrict__ sel, int64_t cap,
+                                          const VerifyTreeMeta* __restrict__ meta) {
+    const int t = blockIdx.x;
+    const int pos0 = meta->pos0;
+    const int width = meta->sel_step[t * 4 + 3]; // kStepWidth
+    int32_t* row = sel + (int64_t) t * cap;
+    for (int i = threadIdx.x; i < width; i += blockDim.x) {
+        const int c = row[i];
+        if (c >= pos0) {
+            const int d = c - pos0;
+            if (d < kTreeMaxT) row[i] = pos0 + (int) meta->path_node[t][d];
+        }
+    }
+}
+
+__global__ void compact_f32_rows_batched_kernel(float* __restrict__ base, int64_t layer_stride_floats,
+                                                int64_t row_floats, TreeCompactMap map) {
+    const int layer = blockIdx.y;
+    const int64_t col = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (col >= row_floats) return;
+    float* lbase = base + (int64_t) layer * layer_stride_floats;
+    for (int i = 1; i < map.n_keep; ++i) {
+        const int s = map.src[i];
+        if (s != i) lbase[(int64_t) i * row_floats + col] = lbase[(int64_t) s * row_floats + col];
+    }
+}
+
+__global__ void compact_qsa_kv_cells_kernel(int kv_kind,
+                                            void* k_buf, void* v_buf, uint16_t* k_scale, uint16_t* v_scale,
+                                            const int32_t* __restrict__ page_table, KvHostPools host,
+                                            int64_t pos0, int kv_heads, int head_dim, int page_size,
+                                            TreeCompactMap map) {
+    const int h = blockIdx.y;
+    const int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    const int q8_groups = head_dim / 64;
+    const int q4_bytes = (head_dim / 32) * 18;
+    for (int i = 1; i < map.n_keep; ++i) {
+        const int s = map.src[i];
+        if (s == i) continue;
+        const int64_t p_src = pos0 + s;
+        const int64_t p_dst = pos0 + i;
+        const int64_t pg_s = (int64_t) page_table[p_src / page_size];
+        const int64_t pg_d = (int64_t) page_table[p_dst / page_size];
+        const int64_t rs = pg_s >= 0 ? (pg_s * kv_heads + h) * page_size + (p_src % page_size) : -1;
+        const int64_t rd = pg_d >= 0 ? (pg_d * kv_heads + h) * page_size + (p_dst % page_size) : -1;
+        const int64_t hrs = ((p_src / page_size) * kv_heads + h) * page_size + (p_src % page_size);
+        const int64_t hrd = ((p_dst / page_size) * kv_heads + h) * page_size + (p_dst % page_size);
+        if (kv_kind == 1) { // int8
+            if (rs >= 0 && rd >= 0) {
+                if (tid < head_dim) {
+                    ((int8_t*) k_buf)[rd * head_dim + tid] = ((const int8_t*) k_buf)[rs * head_dim + tid];
+                    ((int8_t*) v_buf)[rd * head_dim + tid] = ((const int8_t*) v_buf)[rs * head_dim + tid];
+                }
+                if (tid < q8_groups) {
+                    k_scale[rd * q8_groups + tid] = k_scale[rs * q8_groups + tid];
+                    v_scale[rd * q8_groups + tid] = v_scale[rs * q8_groups + tid];
+                }
+            }
+            if (host.k_q != nullptr) {
+                if (tid < head_dim) {
+                    host.k_q[hrd * head_dim + tid] = host.k_q[hrs * head_dim + tid];
+                    host.v_q[hrd * head_dim + tid] = host.v_q[hrs * head_dim + tid];
+                }
+                if (tid < q8_groups) {
+                    host.k_scale[hrd * q8_groups + tid] = host.k_scale[hrs * q8_groups + tid];
+                    host.v_scale[hrd * q8_groups + tid] = host.v_scale[hrs * q8_groups + tid];
+                }
+            }
+        } else if (kv_kind == 2) { // q4
+            if (rs >= 0 && rd >= 0 && tid < q4_bytes) {
+                ((uint8_t*) k_buf)[rd * q4_bytes + tid] = ((const uint8_t*) k_buf)[rs * q4_bytes + tid];
+                ((uint8_t*) v_buf)[rd * q4_bytes + tid] = ((const uint8_t*) v_buf)[rs * q4_bytes + tid];
+            }
+            if (host.k_q4 != nullptr && tid < q4_bytes) {
+                host.k_q4[hrd * q4_bytes + tid] = host.k_q4[hrs * q4_bytes + tid];
+                host.v_q4[hrd * q4_bytes + tid] = host.v_q4[hrs * q4_bytes + tid];
+            }
+        } else if (kv_kind == 3) { // hybrid: k=int8, v=q4
+            if (rs >= 0 && rd >= 0) {
+                if (tid < head_dim) ((int8_t*) k_buf)[rd * head_dim + tid] = ((const int8_t*) k_buf)[rs * head_dim + tid];
+                if (tid < q8_groups) k_scale[rd * q8_groups + tid] = k_scale[rs * q8_groups + tid];
+                if (tid < q4_bytes) ((uint8_t*) v_buf)[rd * q4_bytes + tid] = ((const uint8_t*) v_buf)[rs * q4_bytes + tid];
+            }
+            if (host.k_q != nullptr) {
+                if (tid < head_dim) host.k_q[hrd * head_dim + tid] = host.k_q[hrs * head_dim + tid];
+                if (tid < q8_groups) host.k_scale[hrd * q8_groups + tid] = host.k_scale[hrs * q8_groups + tid];
+            }
+            if (host.v_q4 != nullptr && tid < q4_bytes) {
+                host.v_q4[hrd * q4_bytes + tid] = host.v_q4[hrs * q4_bytes + tid];
+            }
+        } else { // fp16
+            if (rs >= 0 && rd >= 0 && tid < head_dim) {
+                ((uint16_t*) k_buf)[rd * head_dim + tid] = ((const uint16_t*) k_buf)[rs * head_dim + tid];
+                ((uint16_t*) v_buf)[rd * head_dim + tid] = ((const uint16_t*) v_buf)[rs * head_dim + tid];
+            }
+            if (host.k_pool != nullptr && tid < head_dim) {
+                host.k_pool[hrd * head_dim + tid] = host.k_pool[hrs * head_dim + tid];
+                host.v_pool[hrd * head_dim + tid] = host.v_pool[hrs * head_dim + tid];
+            }
+        }
+    }
+}
+
+}  // namespace
+
+void gdn_conv_l2_tree_multi(const float* conv_hist, const float* qkv, const float* w_conv, float* h_out,
+                            int conv_channels, int qk_heads, float eps, int n_tok,
+                            const int8_t* gdn_anc, void* stream) {
+    const dim3 grid((unsigned) (conv_channels / S), (unsigned) n_tok);
+    gdn_conv_l2_tree_kernel<<<grid, S, 0, (cudaStream_t) stream>>>(
+        conv_hist, qkv, w_conv, h_out, conv_channels, qk_heads, eps, gdn_anc);
+    check("gdn_conv_l2_tree_multi");
+}
+
+void gdn_step_tree_norm_multi(float* state, const float* h, int conv_channels, const float* gate, const float* beta,
+                              const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, int n_tok,
+                              const int8_t* save_slot, const int8_t* load_slot, void* stream, void* xq_out) {
+    GdnQ81* const xq = static_cast<GdnQ81*>(xq_out);
+    const dim3 grid((unsigned) h_v, (unsigned) (S / TREE_GS_COLS));
+    const dim3 block(TREE_GS_COLS, RG);
+    gdn_step_tree_split_kernel<<<grid, block, 0, (cudaStream_t) stream>>>(
+        state, h, conv_channels, gate, beta, y, h_k, h_v, n_tok, save_slot, load_slot);
+    const dim3 ng((unsigned) h_v, (unsigned) n_tok);
+    if (xq) gdn_out_norm_kernel<true><<<ng, dim3(S, RG), 0, (cudaStream_t) stream>>>(z, gamma, eps, y, h_v, n_tok, nullptr, 0, xq);
+    else gdn_out_norm_kernel<false><<<ng, dim3(S, RG), 0, (cudaStream_t) stream>>>(z, gamma, eps, y, h_v, n_tok, nullptr, 0, nullptr);
+    check("gdn_step_tree_norm_multi");
+}
+
+void qsa_tree_remap_sel(int32_t* sel, int64_t cap, const VerifyTreeMeta* meta, int n_tok, void* stream) {
+    qsa_tree_remap_sel_kernel<<<(unsigned) n_tok, 256, 0, (cudaStream_t) stream>>>(sel, cap, meta);
+    check("qsa_tree_remap_sel");
+}
+
+void compact_f32_rows_batched(float* base, int n_layers, int64_t layer_stride_floats, int64_t row_floats,
+                              TreeCompactMap map, void* stream) {
+    if (n_layers <= 0 || row_floats <= 0 || map.n_keep <= 1) return;
+    const dim3 grid((unsigned) ((row_floats + 255) / 256), (unsigned) n_layers);
+    compact_f32_rows_batched_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(
+        base, layer_stride_floats, row_floats, map);
+    check("compact_f32_rows_batched");
+}
+
+void compact_qsa_kv_cells(int kv_kind, void* k_buf, void* v_buf, uint16_t* k_scale, uint16_t* v_scale,
+                          const int32_t* page_table, KvHostPools host,
+                          int64_t pos0, int kv_heads, int head_dim, int page_size,
+                          TreeCompactMap map, void* stream) {
+    if (map.n_keep <= 1 || kv_heads <= 0) return;
+    const int n_elems = head_dim > ((head_dim / 32) * 18) ? head_dim : ((head_dim / 32) * 18);
+    const dim3 grid((unsigned) ((n_elems + 255) / 256), (unsigned) kv_heads);
+    compact_qsa_kv_cells_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(
+        kv_kind, k_buf, v_buf, k_scale, v_scale, page_table, host, pos0, kv_heads, head_dim, page_size, map);
+    check("compact_qsa_kv_cells");
+}
+
 }  // namespace strata::kernels
