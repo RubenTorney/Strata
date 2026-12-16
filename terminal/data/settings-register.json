@@ -24,6 +24,39 @@
  ],
  "settings": [
   {
+   "name": "STRATA_ABLATE_CAPTURE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/dsv41/ablate_capture.hpp",
+     "line": 25,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "3273c60b0f",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "3273c60b0f",
+   "last_date": "2026-12-16",
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_ACT_DUMP",
    "backends": [
     "cpu"
@@ -764,13 +797,13 @@
     "docs/DETAILS.md:1514",
     "docs/DETAILS.md:1515",
     "docs/OLDER_GPUS.md:150",
+    "docs/bench-results/2026-12-06-community-rx-6900-xt-qwen4-35b-a3b-q6k-384k/README.md:68",
+    "docs/bench-results/2026-12-06-community-rx-6900-xt-qwen4-35b-a3b-q6k-384k/README.md:165",
+    "docs/bench-results/2026-12-06-community-rx-6900-xt-qwen4-35b-a3b-q6k-384k/README.md:208",
     "docs/bench-results/2026-10-04-community-rtx-5070ti-windows/README.md:113",
     "docs/bench-results/2026-10-04-community-rx-6800-windows/README.md:104",
     "docs/bench-results/2026-10-04-community-rx-7900-gre/README.md:55",
-    "docs/bench-results/2026-10-06-community-2x-rx-7900-gre/README.md:103",
-    "docs/bench-results/2026-12-06-community-rx-6900-xt-qwen4-35b-a3b-q6k-384k/README.md:68",
-    "docs/bench-results/2026-12-06-community-rx-6900-xt-qwen4-35b-a3b-q6k-384k/README.md:165",
-    "docs/bench-results/2026-12-06-community-rx-6900-xt-qwen4-35b-a3b-q6k-384k/README.md:208"
+    "docs/bench-results/2026-10-06-community-2x-rx-7900-gre/README.md:103"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -1422,6 +1455,8 @@
    ],
    "launch_reads": [],
    "doc_mentions": [
+    "docs/STRIX_HALO.md:42",
+    "docs/STRIX_HALO.md:179",
     "docs/AMD_HIP.md:506",
     "docs/BATCHING.md:411",
     "docs/DETAILS.md:295",
@@ -1429,8 +1464,6 @@
     "docs/MULTI_GPU.md:164",
     "docs/PREFILL_HEAD_ALIAS.md:135",
     "docs/SECOND_GPU.md:24",
-    "docs/STRIX_HALO.md:42",
-    "docs/STRIX_HALO.md:179",
     "docs/bench-results/2026-10-11-community-rtx3090-5600x-arena-pin-by-need/README.md:8"
    ],
    "first_commit": "4058aa782b",
@@ -1830,9 +1863,9 @@
     "docs/DETAILS.md:1511",
     "docs/DETAILS.md:1512",
     "docs/DETAILS.md:1759",
+    "docs/QWEN4_35B.md:476",
     "docs/DGX_SPARK_LINUX.md:120",
-    "docs/DGX_SPARK_LINUX.md:123",
-    "docs/QWEN4_35B.md:476"
+    "docs/DGX_SPARK_LINUX.md:123"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -1925,9 +1958,9 @@
    ],
    "launch_reads": [],
    "doc_mentions": [
+    "docs/STRIX_HALO.md:115",
     "docs/COMMUNITY_BENCHMARKS.md:51",
     "docs/RADEON_780M.md:86",
-    "docs/STRIX_HALO.md:115",
     "docs/bench-results/2026-12-06-community-rx9070xt-qwen4-reserve1280/README.md:42",
     "docs/bench-results/2026-12-06-community-rx9070xt-qwen4-reserve1280/README.md:43",
     "docs/bench-results/2026-12-06-community-rx9070xt-qwen4-reserve1280/README.md:110",
@@ -5851,8 +5884,8 @@
    ],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/RADEON_780M.md:84",
-    "docs/STRIX_HALO.md:113"
+    "docs/STRIX_HALO.md:113",
+    "docs/RADEON_780M.md:84"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -6139,12 +6172,6 @@
      "fn": "getenv"
     },
     {
-     "file": "engine/src/prefill/gemm.cu",
-     "line": 1700,
-     "backend": "hip",
-     "fn": "getenv"
-    },
-    {
      "file": "engine/src/prefill/prefill.cpp",
      "line": 7971,
      "backend": "cuda-hip",
@@ -6160,6 +6187,12 @@
      "file": "engine/src/prefill/prefill.cpp",
      "line": 9894,
      "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/prefill/gemm.cu",
+     "line": 1700,
+     "backend": "hip",
      "fn": "getenv"
     },
     {
@@ -6345,6 +6378,7 @@
     "docs/MULTI_GPU.md:258",
     "docs/OLDER_GPUS.md:271",
     "docs/QUANTS.md:106",
+    "docs/bench-results/2026-12-06-community-rx-6900-xt-qwen4-35b-a3b-q6k-384k/README.md:136",
     "docs/bench-results/2026-10-04-rdna2-helper-pcie-share/README.md:8",
     "docs/bench-results/2026-10-04-rdna2-pre75-attention/README.md:96",
     "docs/bench-results/2026-10-05-community-arc-b65/BUILD.md:95",
@@ -6358,8 +6392,7 @@
     "docs/bench-results/2026-10-12-hc-persist-gfx1030/README.md:80",
     "docs/bench-results/2026-10-12-hc-persist-gfx1030/README.md:96",
     "docs/bench-results/2026-10-12-hc-persist-gfx1030/README.md:153",
-    "docs/bench-results/2026-10-12-p40-sm61-kernels/README.md:44",
-    "docs/bench-results/2026-12-06-community-rx-6900-xt-qwen4-35b-a3b-q6k-384k/README.md:136"
+    "docs/bench-results/2026-10-12-p40-sm61-kernels/README.md:44"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -6380,14 +6413,14 @@
    ],
    "reads": [
     {
-     "file": "engine/src/core/expert_source.cpp",
-     "line": 5879,
+     "file": "engine/src/core/verify.cpp",
+     "line": 1904,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
-     "file": "engine/src/core/verify.cpp",
-     "line": 1904,
+     "file": "engine/src/core/expert_source.cpp",
+     "line": 5879,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -6398,14 +6431,14 @@
      "fn": "getenv"
     },
     {
-     "file": "engine/sycl/src/core/expert_source.cpp",
-     "line": 2739,
+     "file": "engine/sycl/src/core/verify.cpp",
+     "line": 1101,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
-     "file": "engine/sycl/src/core/verify.cpp",
-     "line": 1101,
+     "file": "engine/sycl/src/core/expert_source.cpp",
+     "line": 2739,
      "backend": "sycl",
      "fn": "getenv"
     },
@@ -6474,6 +6507,7 @@
     }
    ],
    "doc_mentions": [
+    "docs/STRIX_HALO_WINDOWS.md:112",
     "docs/AMD_HIP.md:565",
     "docs/BATCHING.md:514",
     "docs/BATCHING.md:516",
@@ -6482,8 +6516,6 @@
     "docs/DETAILS.md:1509",
     "docs/DETAILS.md:1525",
     "docs/DETAILS.md:1540",
-    "docs/DGX_SPARK_LINUX.md:108",
-    "docs/DGX_SPARK_LINUX.md:126",
     "docs/MMVQ_IL_TABLE.md:18",
     "docs/MMVQ_IL_TABLE.md:19",
     "docs/MULTI_GPU.md:233",
@@ -6491,7 +6523,8 @@
     "docs/release-notes-0.2.7.md:20",
     "docs/release-notes-0.2.7.md:21",
     "docs/release-notes-0.2.7.md:33",
-    "docs/STRIX_HALO_WINDOWS.md:112"
+    "docs/DGX_SPARK_LINUX.md:108",
+    "docs/DGX_SPARK_LINUX.md:126"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -6950,15 +6983,15 @@
    ],
    "reads": [
     {
-     "file": "engine/src/prefill/gemm.cu",
-     "line": 1623,
-     "backend": "hip",
-     "fn": "getenv"
-    },
-    {
      "file": "engine/src/prefill/prefill.cpp",
      "line": 2399,
      "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/prefill/gemm.cu",
+     "line": 1623,
+     "backend": "hip",
      "fn": "getenv"
     },
     {
@@ -9692,6 +9725,2112 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_DS4_AHEAD_EXL3",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/dsv41/ds4_model.cu",
+     "line": 1759,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "3273c60b0f",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "3273c60b0f",
+   "last_date": "2026-12-16",
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_DS4_CPU_LANE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/dsv41/ds4_model.cu",
+     "line": 10119,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/dsv41/ds4_model.cu",
+     "line": 10158,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "3273c60b0f",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "3273c60b0f",
+   "last_date": "2026-12-16",
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_DS4_DISK_SKIP_AUTO",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/dsv41/ds4_model.cu",
+     "line": 1907,
+     "backend": "cuda-hip",
+     "fn": "env_f"
+    }
+   ],
+   "parse": "float",
+   "default_state": null,
+   "code_default": "0.0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "3273c60b0f",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "3273c60b0f",
+   "last_date": "2026-12-16",
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_DS4_DISK_SKIP_BUDGET",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/dsv41/ds4_model.cu",
+     "line": 1910,
+     "backend": "cuda-hip",
+     "fn": "env_f"
+    }
+   ],
+   "parse": "float",
+   "default_state": null,
+   "code_default": "512.0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "3273c60b0f",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "3273c60b0f",
+   "last_date": "2026-12-16",
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_DS4_DISK_SKIP_FROM",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/dsv41/ds4_model.cu",
+     "line": 1880,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "3273c60b0f",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "3273c60b0f",
+   "last_date": "2026-12-16",
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_DS4_DISK_SKIP_SETTLE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/dsv41/ds4_model.cu",
+     "line": 1909,
+     "backend": "cuda-hip",
+     "fn": "env_f"
+    }
+   ],
+   "parse": "float",
+   "default_state": null,
+   "code_default": "64.0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "3273c60b0f",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "3273c60b0f",
+   "last_date": "2026-12-16",
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_DS4_DISK_SKIP_W",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/dsv41/ds4_model.cu",
+     "line": 1868,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "float",
+   "default_state": null,
+   "code_default": "0.0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "3273c60b0f",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "3273c60b0f",
+   "last_date": "2026-12-16",
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_DS4_DISK_SKIP_WINDOW",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/dsv41/ds4_model.cu",
+     "line": 1908,
+     "backend": "cuda-hip",
+     "fn": "env_f"
+    }
+   ],
+   "parse": "float",
+   "default_state": null,
+   "code_default": "32.0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "3273c60b0f",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "3273c60b0f",
+   "last_date": "2026-12-16",
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_DS4_DRAFT_DEV",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/dsv41/ds4_model.cu",
+     "line": 7416,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/dsv41/ds4_model.cu",
+     "line": 7466,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "3273c60b0f",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "3273c60b0f",
+   "last_date": "2026-12-16",
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_DS4_DRAFT_GPU",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/dsv41/ds4_model.cu",
+     "line": 7412,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "3273c60b0f",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "3273c60b0f",
+   "last_date": "2026-12-16",
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_DS4_DRAFT_VRAM",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/dsv41/ds4_main.cpp",
+     "line": 2096,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "3273c60b0f",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "3273c60b0f",
+   "last_date": "2026-12-16",
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_DS4_DSPARK_CUM",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/dsv41/ds4_main.cpp",
+     "line": 310,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "float",
+   "default_state": null,
+   "code_default": "0.5",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "3273c60b0f",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "3273c60b0f",
+   "last_date": "2026-12-16",
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_DS4_EG_RANDOM",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/dsv41/ds4_engram_io.hpp",
+     "line": 511,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "3273c60b0f",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "3273c60b0f",
+   "last_date": "2026-12-16",
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_DS4_EXPERT_MMQ",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/dsv41/ds4_iq.cu",
+     "line": 2552,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "3273c60b0f",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "3273c60b0f",
+   "last_date": "2026-12-16",
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_DS4_EXPERT_MMQ_MIN",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/dsv41/ds4_iq.cu",
+     "line": 2562,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "3273c60b0f",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "3273c60b0f",
+   "last_date": "2026-12-16",
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_DS4_HELPER_RECENT",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/dsv41/ds4_main.cpp",
+     "line": 2102,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "3273c60b0f",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "3273c60b0f",
+   "last_date": "2026-12-16",
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_DS4_HIPK",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/dsv41/ds4_iq_hip.inc",
+     "line": 260,
+     "backend": "hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/dsv41/ds4_iq_hip.inc",
+     "line": 305,
+     "backend": "hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/dsv41/ds4_iq_hip.inc",
+     "line": 305,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "3273c60b0f",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "3273c60b0f",
+   "last_date": "2026-12-16",
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_DS4_INPLACE_TRIM_GB",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/dsv41/ds4_model.cu",
+     "line": 1781,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "float",
+   "default_state": null,
+   "code_default": "6.0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "3273c60b0f",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "3273c60b0f",
+   "last_date": "2026-12-16",
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_DS4_INPLACE_TRIM_MS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/dsv41/ds4_model.cu",
+     "line": 1788,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "250",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "3273c60b0f",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "3273c60b0f",
+   "last_date": "2026-12-16",
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_DS4_IQ_PERSIST",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/dsv41/ds4_iq.cu",
+     "line": 1901,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "3273c60b0f",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "3273c60b0f",
+   "last_date": "2026-12-16",
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_DS4_LANE_FREE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/dsv41/ds4_model.cu",
+     "line": 10094,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "2",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "3273c60b0f",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "3273c60b0f",
+   "last_date": "2026-12-16",
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_DS4_LANE_PARITY",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/dsv41/ds4_gguf.cu",
+     "line": 359,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "3273c60b0f",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "3273c60b0f",
+   "last_date": "2026-12-16",
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_DS4_LANE_PARITY_SCALAR",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/dsv41/ds4_lane_parity.cpp",
+     "line": 500,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "3273c60b0f",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "3273c60b0f",
+   "last_date": "2026-12-16",
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_DS4_LATE_FILE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/dsv41/ds4_model.cu",
+     "line": 9222,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "3273c60b0f",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "3273c60b0f",
+   "last_date": "2026-12-16",
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_DS4_LOAD_DROP_CACHE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/dsv41/ds4_model.cu",
+     "line": 8848,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "3273c60b0f",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "3273c60b0f",
+   "last_date": "2026-12-16",
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_DS4_LOAD_INTERLEAVE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/dsv41/ds4_model.cu",
+     "line": 9775,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "3273c60b0f",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "3273c60b0f",
+   "last_date": "2026-12-16",
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_DS4_LOAD_THREADS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/dsv41/ds4_model.cu",
+     "line": 9800,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "12",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "3273c60b0f",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "3273c60b0f",
+   "last_date": "2026-12-16",
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_DS4_LT_STORE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/dsv41/ds4_model.cu",
+     "line": 3666,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "3273c60b0f",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "3273c60b0f",
+   "last_date": "2026-12-16",
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_DS4_NO_LIGHT",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/dsv41/ds4_iq.cu",
+     "line": 2124,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "3273c60b0f",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "3273c60b0f",
+   "last_date": "2026-12-16",
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_DS4_NO_TC",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/dsv41/ds4_gguf.cu",
+     "line": 1323,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/dsv41/ds4_iq.cu",
+     "line": 1812,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "3273c60b0f",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "3273c60b0f",
+   "last_date": "2026-12-16",
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_DS4_PIN_BY_NEED",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/dsv41/ds4_model.cu",
+     "line": 9173,
+     "backend": "cuda-hip",
+     "fn": "env_f"
+    },
+    {
+     "file": "engine/src/dsv41/ds4_model.cu",
+     "line": 9178,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "float",
+   "default_state": null,
+   "code_default": "0.0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "3273c60b0f",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "3273c60b0f",
+   "last_date": "2026-12-16",
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_DS4_PIN_GB",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/dsv41/ds4_model.cu",
+     "line": 9183,
+     "backend": "cuda-hip",
+     "fn": "env_f"
+    }
+   ],
+   "parse": "float",
+   "default_state": null,
+   "code_default": "0.0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "3273c60b0f",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "3273c60b0f",
+   "last_date": "2026-12-16",
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_DS4_PREFILL_FUSED",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/dsv41/ds4_iq.cu",
+     "line": 2861,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "3273c60b0f",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "3273c60b0f",
+   "last_date": "2026-12-16",
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_DS4_PREFIX_GB",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/dsv41/ds4_main.cpp",
+     "line": 1269,
+     "backend": "cuda-hip",
+     "fn": "env_num"
+    }
+   ],
+   "parse": "float",
+   "default_state": null,
+   "code_default": "2",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "3273c60b0f",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "3273c60b0f",
+   "last_date": "2026-12-16",
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_DS4_PREFIX_KEEP",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/dsv41/ds4_main.cpp",
+     "line": 1268,
+     "backend": "cuda-hip",
+     "fn": "env_num"
+    }
+   ],
+   "parse": "float",
+   "default_state": null,
+   "code_default": "2",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "3273c60b0f",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "3273c60b0f",
+   "last_date": "2026-12-16",
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_DS4_PREFIX_MIN",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/dsv41/ds4_main.cpp",
+     "line": 1270,
+     "backend": "cuda-hip",
+     "fn": "env_num"
+    }
+   ],
+   "parse": "float",
+   "default_state": null,
+   "code_default": "1024",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "3273c60b0f",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "3273c60b0f",
+   "last_date": "2026-12-16",
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_DS4_PROMPT_SKIP",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/dsv41/ds4_main.cpp",
+     "line": 3941,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/dsv41/ds4_model.cu",
+     "line": 21262,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": "1",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "3273c60b0f",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "3273c60b0f",
+   "last_date": "2026-12-16",
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_DS4_Q8MV_TC",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/dsv41/ds4_gguf.cu",
+     "line": 1718,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "3273c60b0f",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "3273c60b0f",
+   "last_date": "2026-12-16",
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_DS4_Q8_CHECK",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/dsv41/ds4_model.cu",
+     "line": 3773,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "3273c60b0f",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "3273c60b0f",
+   "last_date": "2026-12-16",
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_DS4_RAM_SKIP_W",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/dsv41/ds4_model.cu",
+     "line": 1876,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "float",
+   "default_state": null,
+   "code_default": "0.0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "3273c60b0f",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "3273c60b0f",
+   "last_date": "2026-12-16",
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_DS4_RAM_TIER",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/dsv41/ds4_model.cu",
+     "line": 1847,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/dsv41/ds4_model.cu",
+     "line": 1847,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "3273c60b0f",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "3273c60b0f",
+   "last_date": "2026-12-16",
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_DS4_READ_ORDER",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/dsv41/ds4_main.cpp",
+     "line": 2170,
+     "backend": "cuda-hip",
+     "fn": "read_env"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "3273c60b0f",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "3273c60b0f",
+   "last_date": "2026-12-16",
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_DS4_READ_PIECE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/dsv41/ds4_main.cpp",
+     "line": 2183,
+     "backend": "cuda-hip",
+     "fn": "env_count"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "kReadPieceChunks",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "3273c60b0f",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "3273c60b0f",
+   "last_date": "2026-12-16",
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_DS4_READ_ROUNDS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/dsv41/ds4_main.cpp",
+     "line": 2185,
+     "backend": "cuda-hip",
+     "fn": "env_count"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "kReadRounds",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "3273c60b0f",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "3273c60b0f",
+   "last_date": "2026-12-16",
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_DS4_READ_SHARE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/dsv41/ds4_main.cpp",
+     "line": 2186,
+     "backend": "cuda-hip",
+     "fn": "env_count"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "3273c60b0f",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "3273c60b0f",
+   "last_date": "2026-12-16",
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_DS4_RESIDENT_SKIP_W",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/dsv41/ds4_kernels.cu",
+     "line": 3928,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "float",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "3273c60b0f",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "3273c60b0f",
+   "last_date": "2026-12-16",
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_DS4_RESIDENT_TOPK",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/dsv41/ds4_kernels.cu",
+     "line": 3929,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "3273c60b0f",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "3273c60b0f",
+   "last_date": "2026-12-16",
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_DS4_RESTORE_TAIL_AUTO",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/dsv41/ds4_main.cpp",
+     "line": 1547,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "3273c60b0f",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "3273c60b0f",
+   "last_date": "2026-12-16",
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_DS4_SLOT_CAP",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/dsv41/ds4_main.cpp",
+     "line": 918,
+     "backend": "cuda-hip",
+     "fn": "env_num"
+    }
+   ],
+   "parse": "float",
+   "default_state": null,
+   "code_default": "4",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "3273c60b0f",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "3273c60b0f",
+   "last_date": "2026-12-16",
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_DS4_SLOT_DAYS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/dsv41/ds4_main.cpp",
+     "line": 920,
+     "backend": "cuda-hip",
+     "fn": "env_num"
+    }
+   ],
+   "parse": "float",
+   "default_state": null,
+   "code_default": "7",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "3273c60b0f",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "3273c60b0f",
+   "last_date": "2026-12-16",
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_DS4_SLOT_DIR",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/dsv41/ds4_main.cpp",
+     "line": 1339,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/dsv41/ds4_main.cpp",
+     "line": 1339,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "3273c60b0f",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "3273c60b0f",
+   "last_date": "2026-12-16",
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_DS4_SLOT_GB",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/dsv41/ds4_main.cpp",
+     "line": 921,
+     "backend": "cuda-hip",
+     "fn": "env_num"
+    }
+   ],
+   "parse": "float",
+   "default_state": null,
+   "code_default": "16",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "3273c60b0f",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "3273c60b0f",
+   "last_date": "2026-12-16",
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_DS4_SLOT_KEEP",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/dsv41/ds4_main.cpp",
+     "line": 917,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/dsv41/ds4_main.cpp",
+     "line": 917,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "3273c60b0f",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "3273c60b0f",
+   "last_date": "2026-12-16",
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_DS4_SLOT_MIN",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/dsv41/ds4_main.cpp",
+     "line": 919,
+     "backend": "cuda-hip",
+     "fn": "env_num"
+    }
+   ],
+   "parse": "float",
+   "default_state": null,
+   "code_default": "1024",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "3273c60b0f",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "3273c60b0f",
+   "last_date": "2026-12-16",
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_DS4_STREAM",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/dsv41/ds4_model.cu",
+     "line": 16498,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "3273c60b0f",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "3273c60b0f",
+   "last_date": "2026-12-16",
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_DS4_TIMER_MS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/dsv41/ds4_main.cpp",
+     "line": 3732,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "1",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "3273c60b0f",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "3273c60b0f",
+   "last_date": "2026-12-16",
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_DS4_TP_CHECK",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/dsv41/ds4_model.cu",
+     "line": 5204,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "3273c60b0f",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "3273c60b0f",
+   "last_date": "2026-12-16",
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_DS4_TP_GGUF_UNEVEN",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/dsv41/ds4_model.cu",
+     "line": 3940,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "3273c60b0f",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "3273c60b0f",
+   "last_date": "2026-12-16",
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_DS4_TQ_WORDS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/dsv41/ds4_tq.cu",
+     "line": 473,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "3273c60b0f",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "3273c60b0f",
+   "last_date": "2026-12-16",
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_DS4_VISION_RESIDENT",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/dsv41/ds4_model.cu",
+     "line": 11059,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "3273c60b0f",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "3273c60b0f",
+   "last_date": "2026-12-16",
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_DS4_WATCHDOG_S",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/dsv41/ds4_main.cpp",
+     "line": 794,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "600",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "3273c60b0f",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "3273c60b0f",
+   "last_date": "2026-12-16",
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_DS4_X16",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/dsv41/ds4_iq_hip_r.inc",
+     "line": 219,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "3273c60b0f",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "3273c60b0f",
+   "last_date": "2026-12-16",
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_DUMMY_NODES",
    "backends": [
     "cuda-hip"
@@ -10443,18 +12582,6 @@
      "fn": "lsa_env_truthy"
     },
     {
-     "file": "engine/src/q4lite/q4_arch_switches.hpp",
-     "line": 35,
-     "backend": "cuda-hip",
-     "fn": "env_tri"
-    },
-    {
-     "file": "engine/src/q4lite/q4_attn.cu",
-     "line": 342,
-     "backend": "cuda-hip",
-     "fn": "env_truthy_local"
-    },
-    {
      "file": "engine/src/q4lite/q4_specmoeoff.hpp",
      "line": 58,
      "backend": "cuda-hip",
@@ -10465,6 +12592,18 @@
      "line": 54,
      "backend": "cuda-hip",
      "fn": "mega_env_truthy"
+    },
+    {
+     "file": "engine/src/q4lite/q4_arch_switches.hpp",
+     "line": 35,
+     "backend": "cuda-hip",
+     "fn": "env_tri"
+    },
+    {
+     "file": "engine/src/q4lite/q4_attn.cu",
+     "line": 342,
+     "backend": "cuda-hip",
+     "fn": "env_truthy_local"
     },
     {
      "file": "engine/include/strata/core/q4_arch_switch.hpp",
@@ -11232,10 +13371,10 @@
    ],
    "launch_reads": [],
    "doc_mentions": [
+    "docs/STRIX_HALO.md:116",
     "docs/OLDER_GPUS.md:227",
     "docs/QWEN4_35B.md:475",
-    "docs/RADEON_780M.md:87",
-    "docs/STRIX_HALO.md:116"
+    "docs/RADEON_780M.md:87"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -11925,6 +14064,18 @@
    ],
    "reads": [
     {
+     "file": "engine/src/dsv41/vendor/exl3_cpu.cpp",
+     "line": 1136,
+     "backend": "cpu",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/kernels/cpu/q4s_cpu.cpp",
+     "line": 124,
+     "backend": "cpu",
+     "fn": "getenv"
+    },
+    {
      "file": "engine/src/kernels/cpu/expert_layout.cpp",
      "line": 76,
      "backend": "cpu",
@@ -11933,12 +14084,6 @@
     {
      "file": "engine/src/kernels/cpu/expert_layout.cpp",
      "line": 116,
-     "backend": "cpu",
-     "fn": "getenv"
-    },
-    {
-     "file": "engine/src/kernels/cpu/q4s_cpu.cpp",
-     "line": 124,
      "backend": "cpu",
      "fn": "getenv"
     }
@@ -11957,8 +14102,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "45daf80e66",
-   "last_date": "2026-12-09",
+   "last_commit": "3273c60b0f",
+   "last_date": "2026-12-16",
    "status": "research",
    "owner": "dsv41",
    "note": "[auto] off unless set, not documented for users",
@@ -12393,14 +14538,14 @@
    ],
    "reads": [
     {
-     "file": "engine/src/core/mtp.cpp",
-     "line": 1585,
+     "file": "engine/src/core/verify.cpp",
+     "line": 4223,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
-     "file": "engine/src/core/verify.cpp",
-     "line": 4223,
+     "file": "engine/src/core/mtp.cpp",
+     "line": 1585,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -12417,7 +14562,7 @@
      "fn": "getenv"
     }
    ],
-   "parse": "int",
+   "parse": "flag",
    "default_state": "off",
    "code_default": "0",
    "engine_sets": [],
@@ -12583,15 +14728,15 @@
    ],
    "reads": [
     {
-     "file": "engine/src/prefill/gdn_chunk.cu",
-     "line": 555,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    },
-    {
      "file": "engine/src/prefill/kernels.cu",
      "line": 5793,
      "backend": "cuda",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/prefill/gdn_chunk.cu",
+     "line": 555,
+     "backend": "cuda-hip",
      "fn": "getenv"
     }
    ],
@@ -12651,12 +14796,6 @@
      "fn": "getenv"
     },
     {
-     "file": "engine/src/prefill/gdn_rec_parity.cu",
-     "line": 572,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    },
-    {
      "file": "engine/src/prefill/kernels.cu",
      "line": 2403,
      "backend": "cuda-hip",
@@ -12684,6 +14823,12 @@
      "file": "engine/src/prefill/prefill.cpp",
      "line": 6226,
      "backend": "hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/prefill/gdn_rec_parity.cu",
+     "line": 572,
+     "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
@@ -12901,9 +15046,9 @@
    ],
    "launch_reads": [],
    "doc_mentions": [
+    "docs/STRIX_HALO.md:111",
     "docs/INTEL.md:381",
-    "docs/RADEON_780M.md:84",
-    "docs/STRIX_HALO.md:111"
+    "docs/RADEON_780M.md:84"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -13092,8 +15237,8 @@
    ],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/RADEON_780M.md:84",
-    "docs/STRIX_HALO.md:111"
+    "docs/STRIX_HALO.md:111",
+    "docs/RADEON_780M.md:84"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -13231,8 +15376,8 @@
    ],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/RADEON_780M.md:84",
-    "docs/STRIX_HALO.md:111"
+    "docs/STRIX_HALO.md:111",
+    "docs/RADEON_780M.md:84"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -13405,8 +15550,8 @@
    ],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/RADEON_780M.md:84",
-    "docs/STRIX_HALO.md:111"
+    "docs/STRIX_HALO.md:111",
+    "docs/RADEON_780M.md:84"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -13604,11 +15749,11 @@
    ],
    "launch_reads": [],
    "doc_mentions": [
+    "docs/STRIX_HALO.md:117",
     "docs/DETAILS.md:1509",
     "docs/NVIDIA_V100.md:57",
     "docs/NVIDIA_V100.md:59",
-    "docs/RADEON_780M.md:87",
-    "docs/STRIX_HALO.md:117"
+    "docs/RADEON_780M.md:87"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -13684,14 +15829,14 @@
    ],
    "reads": [
     {
-     "file": "engine/src/prefill/gdn_rec_parity.cu",
-     "line": 614,
+     "file": "engine/src/prefill/kernels.cu",
+     "line": 2496,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
-     "file": "engine/src/prefill/kernels.cu",
-     "line": 2496,
+     "file": "engine/src/prefill/gdn_rec_parity.cu",
+     "line": 614,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -14060,9 +16205,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/release-notes-0.2.3.md:5",
     "docs/STRIX_HALO.md:121",
-    "docs/STRIX_HALO_WINDOWS.md:84"
+    "docs/STRIX_HALO_WINDOWS.md:84",
+    "docs/release-notes-0.2.3.md:5"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -14152,10 +16297,10 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1229",
     "docs/STRIX_HALO.md:105",
     "docs/STRIX_HALO.md:149",
-    "docs/STRIX_HALO_WINDOWS.md:64"
+    "docs/STRIX_HALO_WINDOWS.md:64",
+    "docs/DETAILS.md:1229"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -14260,12 +16405,6 @@
      "fn": "getenv"
     },
     {
-     "file": "engine/src/prefill/gemm.cu",
-     "line": 374,
-     "backend": "hip",
-     "fn": "getenv"
-    },
-    {
      "file": "engine/src/prefill/moe_fused_iq.cu",
      "line": 3246,
      "backend": "hip",
@@ -14274,6 +16413,12 @@
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
      "line": 3272,
+     "backend": "hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/prefill/gemm.cu",
+     "line": 374,
      "backend": "hip",
      "fn": "getenv"
     },
@@ -15992,10 +18137,10 @@
     "docs/DETAILS.md:1508",
     "docs/DETAILS.md:1510",
     "docs/DETAILS.md:1511",
-    "docs/DGX_SPARK_LINUX.md:124",
     "docs/OLDER_GPUS.md:151",
     "docs/QWEN4_35B.md:475",
-    "docs/QWEN4_35B.md:476"
+    "docs/QWEN4_35B.md:476",
+    "docs/DGX_SPARK_LINUX.md:124"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -16417,9 +18562,9 @@
    "doc_mentions": [
     "docs/DETAILS.md:1508",
     "docs/DETAILS.md:1511",
-    "docs/DGX_SPARK_LINUX.md:124",
     "docs/QWEN4_35B.md:475",
-    "docs/QWEN4_35B.md:476"
+    "docs/QWEN4_35B.md:476",
+    "docs/DGX_SPARK_LINUX.md:124"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -16440,14 +18585,14 @@
    ],
    "reads": [
     {
-     "file": "engine/src/kernels/cuda/qsa_prompt_attn.cu",
-     "line": 5352,
+     "file": "engine/src/kernels/cuda/qsa_select.cu",
+     "line": 2867,
      "backend": "hip",
      "fn": "getenv"
     },
     {
-     "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 2867,
+     "file": "engine/src/kernels/cuda/qsa_prompt_attn.cu",
+     "line": 5352,
      "backend": "hip",
      "fn": "getenv"
     },
@@ -16817,14 +18962,14 @@
    ],
    "reads": [
     {
-     "file": "engine/src/kernels/cuda/qsa_prompt_attn.cu",
-     "line": 5354,
+     "file": "engine/src/kernels/cuda/qsa_select.cu",
+     "line": 2869,
      "backend": "hip",
      "fn": "getenv"
     },
     {
-     "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 2869,
+     "file": "engine/src/kernels/cuda/qsa_prompt_attn.cu",
+     "line": 5354,
      "backend": "hip",
      "fn": "getenv"
     },
@@ -17931,8 +20076,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/RADEON_780M.md:80",
     "docs/STRIX_HALO.md:112",
+    "docs/RADEON_780M.md:80",
     "docs/bench-results/2026-10-07-community-gfx1150/README.md:7",
     "docs/bench-results/2026-10-07-community-gfx1150/README.md:87"
    ],
@@ -18100,6 +20245,13 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
+    "docs/STRIX_HALO.md:120",
+    "docs/STRIX_HALO.md:121",
+    "docs/STRIX_HALO.md:238",
+    "docs/STRIX_HALO_WINDOWS.md:65",
+    "docs/STRIX_HALO_WINDOWS.md:66",
+    "docs/UNSLOTH_Q4.md:51",
+    "docs/UNSLOTH_Q4.md:53",
     "docs/AMD_HIP.md:325",
     "docs/AMD_HIP.md:818",
     "docs/INTEL.md:635",
@@ -18108,21 +20260,14 @@
     "docs/MAC.md:296",
     "docs/QUANTS.md:166",
     "docs/release-notes-0.2.3.md:5",
-    "docs/STRIX_HALO.md:120",
-    "docs/STRIX_HALO.md:121",
-    "docs/STRIX_HALO.md:238",
-    "docs/STRIX_HALO_WINDOWS.md:65",
-    "docs/STRIX_HALO_WINDOWS.md:66",
-    "docs/UNSLOTH_Q4.md:51",
-    "docs/UNSLOTH_Q4.md:53",
+    "docs/bench-results/2026-12-06-community-qwen4-trunk40-split-2gpu/README.md:65",
+    "docs/bench-results/2026-12-06-community-rx-6900-xt-qwen4-35b-a3b-q6k-384k/README.md:76",
     "docs/bench-results/2026-10-07-community-gfx1150/README.md:107",
     "docs/bench-results/2026-10-09-community-strix-halo-laptop-70w/README.md:31",
     "docs/bench-results/2026-11-07-community-rtx-4060-ti-plus-rtx-3090-ud-q5-k-xl/README.md:25",
     "docs/bench-results/2026-11-22-community-rtx-4090-qwen3-8-flash-next-unsloth-ud-iq3-xxs/README.md:24",
     "docs/bench-results/2026-12-03-community-rtx-5090-qwen4-35b-a3b/README.md:10",
-    "docs/bench-results/2026-12-03-community-rtx-5090-qwen4-35b-a3b/README.md:17",
-    "docs/bench-results/2026-12-06-community-qwen4-trunk40-split-2gpu/README.md:65",
-    "docs/bench-results/2026-12-06-community-rx-6900-xt-qwen4-35b-a3b-q6k-384k/README.md:76"
+    "docs/bench-results/2026-12-03-community-rtx-5090-qwen4-35b-a3b/README.md:17"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -18699,19 +20844,19 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/AMD_HIP.md:487",
-    "docs/DETAILS.md:1322",
-    "docs/DETAILS.md:1759",
-    "docs/DGX_SPARK_LINUX.md:115",
-    "docs/DGX_SPARK_LINUX.md:141",
-    "docs/QWEN4_35B.md:475",
-    "docs/RADEON_780M.md:92",
-    "docs/RADEON_780M.md:113",
     "docs/STRIX_HALO.md:134",
     "docs/STRIX_HALO.md:142",
     "docs/STRIX_HALO.md:147",
     "docs/STRIX_HALO_WINDOWS.md:70",
     "docs/STRIX_HALO_WINDOWS.md:76",
+    "docs/AMD_HIP.md:487",
+    "docs/DETAILS.md:1322",
+    "docs/DETAILS.md:1759",
+    "docs/QWEN4_35B.md:475",
+    "docs/RADEON_780M.md:92",
+    "docs/RADEON_780M.md:113",
+    "docs/DGX_SPARK_LINUX.md:115",
+    "docs/DGX_SPARK_LINUX.md:141",
     "docs/bench-results/2026-10-07-community-gfx1150/README.md:106",
     "docs/bench-results/2026-10-09-community-strix-halo-laptop-70w/README.md:30",
     "docs/bench-results/2026-10-12-community-gfx1103/README.md:154"
@@ -19024,6 +21169,18 @@
    ],
    "reads": [
     {
+     "file": "engine/src/core/verify.cpp",
+     "line": 534,
+     "backend": "hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/core/verify.cpp",
+     "line": 541,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
      "file": "engine/src/core/gfx11_extra_test.cpp",
      "line": 116,
      "backend": "cuda-hip",
@@ -19072,18 +21229,6 @@
      "fn": "getenv"
     },
     {
-     "file": "engine/src/core/verify.cpp",
-     "line": 534,
-     "backend": "hip",
-     "fn": "getenv"
-    },
-    {
-     "file": "engine/src/core/verify.cpp",
-     "line": 541,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    },
-    {
      "file": "engine/src/program/generate.cpp",
      "line": 5406,
      "backend": "cuda-hip",
@@ -19102,7 +21247,7 @@
      "fn": "getenv"
     }
    ],
-   "parse": "flag",
+   "parse": "int",
    "default_state": "on",
    "code_default": null,
    "engine_sets": [],
@@ -19332,6 +21477,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
+    "docs/STRIX_HALO.md:94",
     "docs/AMD_HIP.md:90",
     "docs/AMD_HIP.md:221",
     "docs/AMD_HIP.md:593",
@@ -19339,19 +21485,18 @@
     "docs/AMD_HIP.md:738",
     "docs/AMD_HIP_PERFORMANCE.md:20",
     "docs/RADEON_780M.md:56",
-    "docs/STRIX_HALO.md:94",
     "docs/bench-results/2026-10-03-community-r9700-windows/README.md:127",
+    "docs/bench-results/2026-10-06-community-rx-7900-xtx/README.md:25",
+    "docs/bench-results/2026-10-06-community-rx-7900-xtx/README.md:59",
+    "docs/bench-results/2026-10-09-community-gfx1151-ud-iq4xs-0.1.41/REPRODUCE.md:59",
     "docs/bench-results/2026-10-04-community-rx-7900-gre/README.md:54",
     "docs/bench-results/2026-10-04-community-rx7900xtx-hipblaslt-100500/README.md:35",
     "docs/bench-results/2026-10-04-community-rx7900xtx-hipblaslt-100500/README.md:45",
     "docs/bench-results/2026-10-06-community-2x-rx-7900-gre/README.md:102",
-    "docs/bench-results/2026-10-06-community-rx-7900-xtx/README.md:25",
-    "docs/bench-results/2026-10-06-community-rx-7900-xtx/README.md:59",
     "docs/bench-results/2026-10-07-community-gfx1150/README.md:49",
     "docs/bench-results/2026-10-07-community-gfx1150/README.md:121",
     "docs/bench-results/2026-10-08-community-r9700-linux/README.md:71",
     "docs/bench-results/2026-10-09-community-4x-rx-7900-xt/README.md:48",
-    "docs/bench-results/2026-10-09-community-gfx1151-ud-iq4xs-0.1.41/REPRODUCE.md:59",
     "docs/bench-results/2026-10-09-community-strix-halo-laptop-70w/README.md:30",
     "docs/bench-results/2026-10-10-community-rx-9070/README.md:62",
     "docs/bench-results/2026-11-22-community-rx-9070-xt/README.md:43"
@@ -20502,24 +22647,24 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
+    "docs/STRIX_HALO.md:136",
+    "docs/STRIX_HALO.md:142",
+    "docs/STRIX_HALO.md:147",
+    "docs/STRIX_HALO_WINDOWS.md:69",
     "docs/AMD_HIP.md:159",
     "docs/AMD_HIP.md:321",
     "docs/AMD_HIP.md:483",
     "docs/RADEON_780M.md:91",
     "docs/RADEON_780M.md:108",
     "docs/release-notes-0.2.0.md:56",
-    "docs/STRIX_HALO.md:136",
-    "docs/STRIX_HALO.md:142",
-    "docs/STRIX_HALO.md:147",
-    "docs/STRIX_HALO_WINDOWS.md:69",
     "docs/bench-results/2026-10-03-community-r9700-windows/METHOD-AND-DISCLOSURES.md:172",
     "docs/bench-results/2026-10-03-community-r9700-windows/README.md:236",
     "docs/bench-results/2026-10-03-community-r9700-windows/README.md:287",
+    "docs/bench-results/2026-10-10-community-rx-9060-xt/METHODS.md:48",
+    "docs/bench-results/2026-10-10-community-rx-9060-xt/README.md:29",
     "docs/bench-results/2026-10-07-community-gfx1150/README.md:103",
     "docs/bench-results/2026-10-08-community-r9700-linux/README.md:70",
     "docs/bench-results/2026-10-09-community-strix-halo-laptop-70w/README.md:31",
-    "docs/bench-results/2026-10-10-community-rx-9060-xt/METHODS.md:48",
-    "docs/bench-results/2026-10-10-community-rx-9060-xt/README.md:29",
     "docs/bench-results/2026-10-10-community-rx-9070/README.md:68",
     "docs/bench-results/2026-10-10-community-rx-9070/README.md:161",
     "docs/bench-results/2026-10-12-community-gfx1103/README.md:153",
@@ -25622,13 +27767,13 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
+    "docs/STRIX_HALO.md:143",
+    "docs/STRIX_HALO.md:150",
+    "docs/STRIX_HALO_WINDOWS.md:75",
     "docs/AMD_HIP.md:489",
     "docs/RADEON_780M.md:92",
     "docs/RADEON_780M.md:93",
-    "docs/release-notes-0.2.1.md:41",
-    "docs/STRIX_HALO.md:143",
-    "docs/STRIX_HALO.md:150",
-    "docs/STRIX_HALO_WINDOWS.md:75"
+    "docs/release-notes-0.2.1.md:41"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -25826,12 +27971,6 @@
    ],
    "reads": [
     {
-     "file": "engine/src/inkling2/cuda/ink_moe_fp4_sm120.cu",
-     "line": 4330,
-     "backend": "cuda",
-     "fn": "getenv"
-    },
-    {
      "file": "engine/src/inkling2/cuda/ink_sm120_cfg.cuh",
      "line": 244,
      "backend": "cuda",
@@ -25842,9 +27981,15 @@
      "line": 253,
      "backend": "cuda",
      "fn": "getenv"
+    },
+    {
+     "file": "engine/src/inkling2/cuda/ink_moe_fp4_sm120.cu",
+     "line": 4330,
+     "backend": "cuda",
+     "fn": "getenv"
     }
    ],
-   "parse": "string",
+   "parse": "int",
    "default_state": null,
    "code_default": null,
    "engine_sets": [],
@@ -25871,14 +28016,14 @@
    ],
    "reads": [
     {
-     "file": "engine/src/inkling2/cuda/ink_moe_fp4_sm120.cu",
-     "line": 4331,
+     "file": "engine/src/inkling2/cuda/ink_sm120_cfg.cuh",
+     "line": 231,
      "backend": "cuda",
      "fn": "getenv"
     },
     {
-     "file": "engine/src/inkling2/cuda/ink_sm120_cfg.cuh",
-     "line": 231,
+     "file": "engine/src/inkling2/cuda/ink_moe_fp4_sm120.cu",
+     "line": 4331,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -26701,15 +28846,15 @@
      "fn": "getenv"
     },
     {
-     "file": "engine/src/inkling2/cuda/ink_dflash2_path.cuh",
-     "line": 164,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    },
-    {
      "file": "engine/src/inkling2/sycl/ink_sy_dflash2.h",
      "line": 86,
      "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/inkling2/cuda/ink_dflash2_path.cuh",
+     "line": 164,
+     "backend": "cuda-hip",
      "fn": "getenv"
     }
    ],
@@ -26781,21 +28926,21 @@
    ],
    "reads": [
     {
-     "file": "engine/src/inkling2/cuda/ink_dflash2.cuh",
-     "line": 43,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    },
-    {
-     "file": "engine/src/inkling2/cuda/ink_dflash2.cuh",
-     "line": 43,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    },
-    {
      "file": "engine/src/inkling2/metal/ink_metal_dflash2.h",
      "line": 143,
      "backend": "metal",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/inkling2/cuda/ink_dflash2.cuh",
+     "line": 43,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/inkling2/cuda/ink_dflash2.cuh",
+     "line": 43,
+     "backend": "cuda-hip",
      "fn": "getenv"
     }
    ],
@@ -27598,20 +29743,14 @@
    ],
    "reads": [
     {
-     "file": "engine/src/inkling2/ink_backend.h",
-     "line": 22,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    },
-    {
      "file": "engine/src/inkling2/ink_gguf_loader.h",
      "line": 80,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
-     "file": "engine/src/inkling2/cuda/ink_dflash2_path.cuh",
-     "line": 33,
+     "file": "engine/src/inkling2/ink_backend.h",
+     "line": 22,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -27637,6 +29776,12 @@
      "file": "engine/src/inkling2/sycl/ink_sy_dflash2.h",
      "line": 68,
      "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/inkling2/cuda/ink_dflash2_path.cuh",
+     "line": 33,
+     "backend": "cuda-hip",
      "fn": "getenv"
     }
    ],
@@ -35152,19 +37297,19 @@
    ],
    "reads": [
     {
-     "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 1183,
-     "backend": "hip",
-     "fn": "getenv"
-    },
-    {
      "file": "engine/src/inkling2/metal/ink_metal_runner.h",
      "line": 501,
      "backend": "metal",
      "fn": "getenv"
+    },
+    {
+     "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+     "line": 1183,
+     "backend": "hip",
+     "fn": "getenv"
     }
    ],
-   "parse": "flag",
+   "parse": "int",
    "default_state": null,
    "code_default": null,
    "engine_sets": [],
@@ -35210,15 +37355,15 @@
      "fn": "getenv"
     },
     {
-     "file": "engine/src/inkling2/cuda/ink_tail_skip.cuh",
-     "line": 150,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    },
-    {
      "file": "engine/src/inkling2/sycl/ink_sy_intelarc_cfg.h",
      "line": 75,
      "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/inkling2/cuda/ink_tail_skip.cuh",
+     "line": 150,
+     "backend": "cuda-hip",
      "fn": "getenv"
     }
    ],
@@ -37033,6 +39178,45 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_IQ_DN_RW4",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/dsv41/ds4_iq.cu",
+     "line": 1964,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/dsv41/ds4_iq.cu",
+     "line": 1964,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "3273c60b0f",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "3273c60b0f",
+   "last_date": "2026-12-16",
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_IQ_GATHER",
    "backends": [
     "cpu"
@@ -37117,6 +39301,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
+    "docs/SPLIT_SERVE.md:125",
     "docs/BATCHING.md:666",
     "docs/BATCHING.md:797",
     "docs/DETAILS.md:398",
@@ -37125,14 +39310,13 @@
     "docs/DETAILS.md:1672",
     "docs/OLDER_GPUS.md:268",
     "docs/RESEARCH_RUNS.md:21",
-    "docs/SPLIT_SERVE.md:125",
     "docs/bench-results/2026-10-01-community-rtx-5090-5950x/README.md:54",
     "docs/bench-results/2026-10-01-community-rtx-5090-5950x/README.md:58",
     "docs/bench-results/2026-10-01-community-rtx-5090-5950x/README.md:237",
     "docs/bench-results/2026-10-03-community-r9700-windows/METHOD-AND-DISCLOSURES.md:242",
     "docs/bench-results/2026-10-03-community-r9700-windows/README.md:153",
-    "docs/bench-results/2026-10-08-community-r9700-linux/README.md:64",
     "docs/bench-results/2026-10-09-community-gfx1151-ud-iq4xs-0.1.41/README.md:105",
+    "docs/bench-results/2026-10-08-community-r9700-linux/README.md:64",
     "docs/bench-results/2026-10-09-community-rtx-5080-w7-2475x-ud-iq4xs-786k/README.md:56",
     "docs/bench-results/2026-10-09-community-rtx-5080-w7-2475x-ud-iq4xs-786k/README.md:65",
     "docs/bench-results/2026-10-09-community-rtx-5080-w7-2475x-ud-iq4xs-786k/README.md:156",
@@ -37149,6 +39333,267 @@
    "status": "rollback",
    "owner": "kernels/native_expert_parity.cpp",
    "note": "[reviewed] PR #1818 \"makes STRATA_IQ_MT_MIN=1 behaviour the DEFAULT\"; variable keeps old rounding. [sweep-1011.md:59]",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_IQ_MV56",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/dsv41/ds4_iq.cu",
+     "line": 2212,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/dsv41/ds4_iq.cu",
+     "line": 2212,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "3273c60b0f",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "3273c60b0f",
+   "last_date": "2026-12-16",
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_IQ_MV8",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/dsv41/ds4_iq.cu",
+     "line": 2206,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/dsv41/ds4_iq.cu",
+     "line": 2206,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "3273c60b0f",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "3273c60b0f",
+   "last_date": "2026-12-16",
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_IQ_MV_REG",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/dsv41/ds4_iq.cu",
+     "line": 2217,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/dsv41/ds4_iq.cu",
+     "line": 2217,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "3273c60b0f",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "3273c60b0f",
+   "last_date": "2026-12-16",
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_IQ_MV_REG_MIN",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/dsv41/ds4_iq.cu",
+     "line": 2224,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/dsv41/ds4_iq.cu",
+     "line": 2224,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "3273c60b0f",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "3273c60b0f",
+   "last_date": "2026-12-16",
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_IQ_MV_REG_THREADS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/dsv41/ds4_iq.cu",
+     "line": 2234,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "128",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "3273c60b0f",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "3273c60b0f",
+   "last_date": "2026-12-16",
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_IQ_MV_RW",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/dsv41/ds4_iq.cu",
+     "line": 2349,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "3273c60b0f",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "3273c60b0f",
+   "last_date": "2026-12-16",
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_IQ_NE56",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/dsv41/ds4_iq.cu",
+     "line": 2023,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/dsv41/ds4_iq.cu",
+     "line": 2023,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "3273c60b0f",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "3273c60b0f",
+   "last_date": "2026-12-16",
+   "status": "",
+   "owner": "",
+   "note": "",
    "retire_after": "",
    "retired_in": ""
   },
@@ -37203,6 +39648,45 @@
    "status": "default",
    "owner": "kernels/cpu",
    "note": "[auto] tunable with a built-in default 2048 (src/kernels/cpu/iq_avx1.cpp:138)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_IQ_Q8_WIDE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/dsv41/ds4_iq.cu",
+     "line": 1331,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/dsv41/ds4_iq.cu",
+     "line": 1331,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "3273c60b0f",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "3273c60b0f",
+   "last_date": "2026-12-16",
+   "status": "",
+   "owner": "",
+   "note": "",
    "retire_after": "",
    "retired_in": ""
   },
@@ -37584,11 +40068,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
+    "docs/UNSLOTH_Q4.md:232",
     "docs/QUANTS.md:37",
     "docs/QUANTS.md:40",
     "docs/QUANTS.md:41",
     "docs/QUANTS.md:125",
-    "docs/UNSLOTH_Q4.md:232",
     "docs/bench-results/2026-10-01-community-rtx-pro-4500/README.md:104",
     "docs/bench-results/2026-10-01-community-rtx-pro-4500/README.md:346",
     "docs/bench-results/2026-10-01-community-rtx-pro-4500/README.md:348",
@@ -38913,9 +41397,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:952",
     "docs/SPLIT_SERVE.md:159",
-    "docs/SPLIT_SERVE.md:187"
+    "docs/SPLIT_SERVE.md:187",
+    "docs/DETAILS.md:952"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -42471,11 +44955,11 @@
    ],
    "launch_reads": [],
    "doc_mentions": [
+    "docs/STRIX_HALO.md:116",
     "docs/DETAILS.md:1509",
     "docs/NVIDIA_V100.md:57",
     "docs/QWEN4_35B.md:476",
-    "docs/RADEON_780M.md:87",
-    "docs/STRIX_HALO.md:116"
+    "docs/RADEON_780M.md:87"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -42745,13 +45229,13 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/QUANTS.md:60",
     "docs/UNSLOTH_Q4.md:198",
     "docs/UNSLOTH_Q4.md:223",
+    "docs/QUANTS.md:60",
+    "docs/bench-results/2026-10-07-v100-prompt-experts/README.md:45",
     "docs/bench-results/2026-10-03-v100-prompt-attn/README.md:63",
     "docs/bench-results/2026-10-04-rdna2-fp16-prompt/README.md:110",
     "docs/bench-results/2026-10-04-rdna2-pre75-attention/README.md:85",
-    "docs/bench-results/2026-10-07-v100-prompt-experts/README.md:45",
     "docs/bench-results/2026-10-12-hc-persist-gfx1030/README.md:111"
    ],
    "first_commit": "4058aa782b",
@@ -42834,12 +45318,12 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/QUANTS.md:60",
     "docs/UNSLOTH_Q4.md:198",
     "docs/UNSLOTH_Q4.md:223",
+    "docs/QUANTS.md:60",
+    "docs/bench-results/2026-10-07-v100-prompt-experts/README.md:45",
     "docs/bench-results/2026-10-03-v100-prompt-attn/README.md:63",
-    "docs/bench-results/2026-10-04-rdna2-fp16-prompt/README.md:111",
-    "docs/bench-results/2026-10-07-v100-prompt-experts/README.md:45"
+    "docs/bench-results/2026-10-04-rdna2-fp16-prompt/README.md:111"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -42881,8 +45365,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:325",
     "docs/UNSLOTH_Q4.md:231",
+    "docs/DETAILS.md:325",
     "docs/bench-results/2026-10-01-iq4xs-64gb/README.md:105",
     "docs/bench-results/2026-10-08-community-2x-rtx3080-20gb-ud-q4-k-xl-512k-pool/README.md:107",
     "docs/bench-results/2026-10-08-community-rtx4070-iq2-xs/README.md:55"
@@ -42927,8 +45411,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:317",
-    "docs/UNSLOTH_Q4.md:231"
+    "docs/UNSLOTH_Q4.md:231",
+    "docs/DETAILS.md:317"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -46306,6 +48790,249 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_MIXED_FRONT",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/dsv41/ds4_model.cu",
+     "line": 3656,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "3273c60b0f",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "3273c60b0f",
+   "last_date": "2026-12-16",
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MIXED_GUESS_STATS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/dsv41/ds4_part_impl.inc",
+     "line": 1343,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "3273c60b0f",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "3273c60b0f",
+   "last_date": "2026-12-16",
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MIXED_LEAD",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/dsv41/ds4_model.cu",
+     "line": 21479,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/dsv41/ds4_model.cu",
+     "line": 21479,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "3273c60b0f",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "3273c60b0f",
+   "last_date": "2026-12-16",
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MIXED_MARGIN_GB",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/dsv41/ds4_main.cpp",
+     "line": 3908,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "float",
+   "default_state": null,
+   "code_default": "1.0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "3273c60b0f",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "3273c60b0f",
+   "last_date": "2026-12-16",
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MIXED_SHM",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/dsv41/ds4_part_impl.inc",
+     "line": 613,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "3273c60b0f",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "3273c60b0f",
+   "last_date": "2026-12-16",
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MIXED_TRACE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/dsv41/ds4_part_impl.inc",
+     "line": 74,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/dsv41/ds4_part_impl.inc",
+     "line": 74,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "3273c60b0f",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "3273c60b0f",
+   "last_date": "2026-12-16",
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MIXED_WAIT_S",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/dsv41/ds4_model.cu",
+     "line": 5317,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "float",
+   "default_state": null,
+   "code_default": "900.0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "3273c60b0f",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "3273c60b0f",
+   "last_date": "2026-12-16",
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_MLA_FORCE",
    "backends": [
     "cuda-hip"
@@ -46584,21 +49311,21 @@
    ],
    "launch_reads": [],
    "doc_mentions": [
+    "docs/UNSLOTH_Q4.md:50",
+    "docs/UNSLOTH_Q4.md:220",
+    "docs/UNSLOTH_Q4.md:333",
+    "docs/UNSLOTH_Q6.md:17",
+    "docs/UNSLOTH_Q6.md:102",
     "docs/COMMUNITY_BENCHMARKS.md:51",
     "docs/DETAILS.md:1227",
     "docs/QUANTS.md:37",
     "docs/QUANTS.md:39",
     "docs/QUANTS.md:51",
     "docs/QUANTS.md:86",
-    "docs/UNSLOTH_Q4.md:50",
-    "docs/UNSLOTH_Q4.md:220",
-    "docs/UNSLOTH_Q4.md:333",
-    "docs/UNSLOTH_Q6.md:17",
-    "docs/UNSLOTH_Q6.md:102",
-    "docs/bench-results/2026-11-07-community-rtx-4060-ti-plus-rtx-3090-ud-q5-k-xl/README.md:25",
     "docs/bench-results/2026-12-06-community-rx9070xt-qwen4-reserve1280/README.md:42",
     "docs/bench-results/2026-12-06-community-rx9070xt-qwen4-reserve1280/README.md:113",
-    "docs/bench-results/2026-12-06-community-rx9070xt-qwen4-reserve1280/README.md:146"
+    "docs/bench-results/2026-12-06-community-rx9070xt-qwen4-reserve1280/README.md:146",
+    "docs/bench-results/2026-11-07-community-rtx-4060-ti-plus-rtx-3090-ud-q5-k-xl/README.md:25"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -46826,12 +49553,12 @@
    ],
    "launch_reads": [],
    "doc_mentions": [
+    "docs/STRIX_HALO.md:115",
     "docs/A770_SPEED_SPEC.md:144",
     "docs/A770_SPEED_SPEC.md:468",
     "docs/A770_SPEED_SPEC.md:509",
     "docs/A770_SPEED_SPEC.md:512",
-    "docs/RADEON_780M.md:86",
-    "docs/STRIX_HALO.md:115"
+    "docs/RADEON_780M.md:86"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -48774,10 +51501,10 @@
    "doc_mentions": [
     "docs/MULTI_GPU.md:194",
     "docs/QWEN4_35B.md:224",
+    "docs/bench-results/2026-12-03-qwen4-35b-a3b-2x-v100-mtp/README.md:25",
     "docs/bench-results/2026-10-20-0.2.1-idle-gpu/README.md:36",
     "docs/bench-results/2026-10-20-0.2.1-idle-gpu/README.md:48",
     "docs/bench-results/2026-12-03-qwen4-35b-a3b-1x-v100-mtp/README.md:24",
-    "docs/bench-results/2026-12-03-qwen4-35b-a3b-2x-v100-mtp/README.md:25",
     "docs/bench-results/2026-12-04-community-rtx-4090-qwen4-35b-a3b-iq3-xxs-iq3xxs/README.md:66"
    ],
    "first_commit": "4058aa782b",
@@ -49152,17 +51879,17 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/QWEN4_35B.md:68",
     "docs/TROUBLESHOOTING.md:121",
+    "docs/QWEN4_35B.md:68",
+    "docs/bench-results/2026-12-06-community-r9700-qwen4-35b-a3b-ista-gsq-rco/README.md:72",
+    "docs/bench-results/2026-12-03-qwen4-35b-a3b-2x-v100-mtp/README.md:25",
     "docs/bench-results/2026-10-12-community-gfx1103/README.md:122",
     "docs/bench-results/2026-12-03-qwen4-35b-a3b-1x-v100/README.md:24",
     "docs/bench-results/2026-12-03-qwen4-35b-a3b-1x-v100-mtp/README.md:24",
     "docs/bench-results/2026-12-03-qwen4-35b-a3b-2x-v100/README.md:25",
-    "docs/bench-results/2026-12-03-qwen4-35b-a3b-2x-v100-mtp/README.md:25",
     "docs/bench-results/2026-12-03-qwen4-35b-a3b-3x-v100/README.md:26",
     "docs/bench-results/2026-12-04-community-rtx-2080-ti-qwen4-35b-a3b-q4km/README.md:70",
-    "docs/bench-results/2026-12-04-community-rtx-3090-qwen4-35b-a3b-ud-q4-k-xl/README.md:63",
-    "docs/bench-results/2026-12-06-community-r9700-qwen4-35b-a3b-ista-gsq-rco/README.md:72"
+    "docs/bench-results/2026-12-04-community-rtx-3090-qwen4-35b-a3b-ud-q4-k-xl/README.md:63"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -49208,8 +51935,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "4058aa782b",
-   "last_date": "2026-11-17",
+   "last_commit": "3273c60b0f",
+   "last_date": "2026-12-16",
    "status": "opt-in",
    "owner": "kernels/cpu",
    "note": "[auto] documented for users (docs/DETAILS.md:1088)",
@@ -49224,16 +51951,16 @@
    ],
    "reads": [
     {
-     "file": "engine/src/core/mtp.cpp",
-     "line": 1731,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    },
-    {
      "file": "engine/src/core/verify.cpp",
      "line": 422,
      "backend": "cuda-hip",
      "fn": "env_on"
+    },
+    {
+     "file": "engine/src/core/mtp.cpp",
+     "line": 1731,
+     "backend": "cuda-hip",
+     "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/core/mtp.cpp",
@@ -49780,6 +52507,12 @@
    ],
    "reads": [
     {
+     "file": "engine/src/core/verify.cpp",
+     "line": 421,
+     "backend": "cuda-hip",
+     "fn": "env_on"
+    },
+    {
      "file": "engine/src/core/mtp.cpp",
      "line": 1977,
      "backend": "cuda-hip",
@@ -49790,12 +52523,6 @@
      "line": 3596,
      "backend": "cuda-hip",
      "fn": "getenv"
-    },
-    {
-     "file": "engine/src/core/verify.cpp",
-     "line": 421,
-     "backend": "cuda-hip",
-     "fn": "env_on"
     },
     {
      "file": "engine/src/kernels/cuda/fused_gr.cu",
@@ -51797,13 +54524,13 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/AMD_HIP.md:485",
-    "docs/RADEON_780M.md:92",
-    "docs/RADEON_780M.md:110",
     "docs/STRIX_HALO.md:135",
     "docs/STRIX_HALO.md:142",
     "docs/STRIX_HALO.md:147",
     "docs/STRIX_HALO_WINDOWS.md:70",
+    "docs/AMD_HIP.md:485",
+    "docs/RADEON_780M.md:92",
+    "docs/RADEON_780M.md:110",
     "docs/bench-results/2026-10-07-community-gfx1150/README.md:106",
     "docs/bench-results/2026-10-09-community-strix-halo-laptop-70w/README.md:31",
     "docs/bench-results/2026-10-12-community-gfx1103/README.md:153"
@@ -53322,6 +56049,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
+    "docs/STRIX_HALO.md:132",
+    "docs/STRIX_HALO.md:144",
+    "docs/STRIX_HALO.md:147",
+    "docs/STRIX_HALO.md:156",
+    "docs/STRIX_HALO_WINDOWS.md:70",
     "docs/AMD_HIP.md:322",
     "docs/AMD_HIP.md:544",
     "docs/AMD_HIP.md:851",
@@ -53333,7 +56065,6 @@
     "docs/DETAILS.md:1526",
     "docs/DETAILS.md:1528",
     "docs/DETAILS.md:1670",
-    "docs/DGX_SPARK_LINUX.md:112",
     "docs/MULTI_GPU.md:361",
     "docs/OLDER_GPUS.md:227",
     "docs/QWEN4_35B.md:475",
@@ -53341,11 +56072,7 @@
     "docs/RADEON_780M.md:93",
     "docs/RADEON_780M.md:112",
     "docs/release-notes-0.2.0.md:56",
-    "docs/STRIX_HALO.md:132",
-    "docs/STRIX_HALO.md:144",
-    "docs/STRIX_HALO.md:147",
-    "docs/STRIX_HALO.md:156",
-    "docs/STRIX_HALO_WINDOWS.md:70",
+    "docs/DGX_SPARK_LINUX.md:112",
     "docs/bench-results/COMMUNITY.md:32",
     "docs/bench-results/2026-10-01-community-rtx-5090-5950x/README.md:58",
     "docs/bench-results/2026-10-01-community-rtx-5090-5950x/README.md:195",
@@ -53354,6 +56081,8 @@
     "docs/bench-results/2026-10-01-community-rtx-5090-5950x/README.md:245",
     "docs/bench-results/2026-10-03-community-r9700-windows/METHOD-AND-DISCLOSURES.md:122",
     "docs/bench-results/2026-10-03-community-r9700-windows/README.md:238",
+    "docs/bench-results/2026-10-04-community-rtx-5090-9700x/README.md:53",
+    "docs/bench-results/2026-10-04-community-rtx-5090-9700x/README.md:188",
     "docs/bench-results/2026-10-03-dev-5090/README.md:5",
     "docs/bench-results/2026-10-03-dev-5090/README.md:26",
     "docs/bench-results/2026-10-03-dev-5090/README.md:43",
@@ -53365,8 +56094,6 @@
     "docs/bench-results/2026-10-04-community-rtx-4080s-iq3s/README.md:243",
     "docs/bench-results/2026-10-04-community-rtx-5070ti-windows/README.md:58",
     "docs/bench-results/2026-10-04-community-rtx-5070ti-windows/README.md:102",
-    "docs/bench-results/2026-10-04-community-rtx-5090-9700x/README.md:53",
-    "docs/bench-results/2026-10-04-community-rtx-5090-9700x/README.md:188",
     "docs/bench-results/2026-10-05-community-rtx-5090-9700x-iq3s/README.md:56",
     "docs/bench-results/2026-10-05-community-rtx-5090-9700x-iq3s/README.md:156",
     "docs/bench-results/2026-10-06-community-2x-rx-7900-gre/README.md:105",
@@ -53575,9 +56302,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DGX_SPARK_LINUX.md:113",
+    "docs/STRIX_HALO.md:157",
     "docs/QUANTS.md:37",
-    "docs/STRIX_HALO.md:157"
+    "docs/DGX_SPARK_LINUX.md:113"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -54273,6 +57000,12 @@
    ],
    "reads": [
     {
+     "file": "engine/src/prefill/prefill.cpp",
+     "line": 1198,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
      "file": "engine/src/prefill/gemm.cu",
      "line": 1536,
      "backend": "hip",
@@ -54282,12 +57015,6 @@
      "file": "engine/src/prefill/gemm.cu",
      "line": 1750,
      "backend": "hip",
-     "fn": "getenv"
-    },
-    {
-     "file": "engine/src/prefill/prefill.cpp",
-     "line": 1198,
-     "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
@@ -54325,6 +57052,10 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
+    "docs/STRIX_HALO.md:133",
+    "docs/STRIX_HALO.md:142",
+    "docs/STRIX_HALO.md:147",
+    "docs/STRIX_HALO_WINDOWS.md:70",
     "docs/AMD_HIP.md:327",
     "docs/AMD_HIP.md:484",
     "docs/AMD_HIP.md:879",
@@ -54333,10 +57064,6 @@
     "docs/RADEON_780M.md:91",
     "docs/RADEON_780M.md:109",
     "docs/release-notes-0.2.2.md:16",
-    "docs/STRIX_HALO.md:133",
-    "docs/STRIX_HALO.md:142",
-    "docs/STRIX_HALO.md:147",
-    "docs/STRIX_HALO_WINDOWS.md:70",
     "docs/bench-results/2026-10-07-community-gfx1150/README.md:105",
     "docs/bench-results/2026-10-09-community-4x-rx-7900-xt/README.md:51",
     "docs/bench-results/2026-10-09-community-4x-rx-7900-xt/README.md:56",
@@ -54648,15 +57375,15 @@
    ],
    "reads": [
     {
-     "file": "engine/src/prefill/gemm_mxfp8.cuh",
-     "line": 710,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    },
-    {
      "file": "engine/src/prefill/prefill.cpp",
      "line": 1131,
      "backend": "cuda",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/prefill/gemm_mxfp8.cuh",
+     "line": 710,
+     "backend": "cuda-hip",
      "fn": "getenv"
     }
    ],
@@ -54721,19 +57448,19 @@
    ],
    "reads": [
     {
-     "file": "engine/src/prefill/gemm_mxfp8.cuh",
-     "line": 541,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    },
-    {
      "file": "engine/src/prefill/prefill.cpp",
      "line": 1130,
      "backend": "cuda",
      "fn": "getenv"
+    },
+    {
+     "file": "engine/src/prefill/gemm_mxfp8.cuh",
+     "line": 541,
+     "backend": "cuda-hip",
+     "fn": "getenv"
     }
    ],
-   "parse": "flag",
+   "parse": "string",
    "default_state": "off",
    "code_default": null,
    "engine_sets": [],
@@ -55291,15 +58018,15 @@
    ],
    "reads": [
     {
-     "file": "engine/src/prefill/gemm.cu",
-     "line": 1749,
-     "backend": "hip",
-     "fn": "getenv"
-    },
-    {
      "file": "engine/src/prefill/prefill.cpp",
      "line": 1198,
      "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/prefill/gemm.cu",
+     "line": 1749,
+     "backend": "hip",
      "fn": "getenv"
     },
     {
@@ -55333,12 +58060,12 @@
    ],
    "launch_reads": [],
    "doc_mentions": [
+    "docs/STRIX_HALO.md:113",
     "docs/AMD_HIP.md:327",
     "docs/AMD_HIP.md:892",
     "docs/GDN_CONTRACT.md:42",
     "docs/RADEON_780M.md:85",
-    "docs/release-notes-0.2.2.md:16",
-    "docs/STRIX_HALO.md:113"
+    "docs/release-notes-0.2.2.md:16"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -56093,6 +58820,12 @@
      "fn": "getenv"
     },
     {
+     "file": "engine/src/prefill/prefill.cpp",
+     "line": 1033,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
      "file": "engine/src/prefill/gemm.cu",
      "line": 1537,
      "backend": "hip",
@@ -56102,12 +58835,6 @@
      "file": "engine/src/prefill/gemm.cu",
      "line": 1751,
      "backend": "hip",
-     "fn": "getenv"
-    },
-    {
-     "file": "engine/src/prefill/prefill.cpp",
-     "line": 1033,
-     "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
@@ -56138,10 +58865,10 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/AMD_HIP.md:880",
     "docs/STRIX_HALO.md:128",
     "docs/STRIX_HALO.md:138",
     "docs/STRIX_HALO.md:144",
+    "docs/AMD_HIP.md:880",
     "docs/bench-results/2026-10-09-community-4x-rx-7900-xt/README.md:51",
     "docs/bench-results/2026-10-09-community-4x-rx-7900-xt/README.md:56",
     "docs/bench-results/2026-10-09-community-strix-halo-laptop-70w/README.md:31"
@@ -56570,10 +59297,10 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
+    "docs/TERMINAL_LAUNCH.md:81",
     "docs/DETAILS.md:294",
     "docs/DETAILS.md:1722",
     "docs/DOCKER.md:159",
-    "docs/TERMINAL_LAUNCH.md:81",
     "docs/bench-results/README.md:153",
     "docs/bench-results/2026-10-11-community-rtx3090-5600x-arena-pin-by-need/README.md:1",
     "docs/bench-results/2026-10-11-community-rtx3090-5600x-arena-pin-by-need/README.md:8"
@@ -58102,9 +60829,9 @@
    ],
    "launch_reads": [],
    "doc_mentions": [
+    "docs/STRIX_HALO.md:117",
     "docs/OLDER_GPUS.md:104",
     "docs/RADEON_780M.md:87",
-    "docs/STRIX_HALO.md:117",
     "docs/bench-results/2026-10-03-community-r9700-windows/METHOD-AND-DISCLOSURES.md:123",
     "docs/bench-results/2026-10-03-community-r9700-windows/README.md:243",
     "docs/bench-results/2026-10-04-community-rx-6800-windows/README.md:84"
@@ -58560,6 +61287,72 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POOL_FULL_DRAFT",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/dsv41/ds4_part_impl.inc",
+     "line": 1305,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "3273c60b0f",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "3273c60b0f",
+   "last_date": "2026-12-16",
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POOL_SKIP_DENSE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/dsv41/ds4_part_impl.inc",
+     "line": 131,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "3273c60b0f",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "3273c60b0f",
+   "last_date": "2026-12-16",
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POOL_SPIN_US",
    "backends": [
     "cpu"
@@ -58639,6 +61432,39 @@
    "status": "opt-in",
    "owner": "kernels/cpu",
    "note": "PR #6550: static worker row slices in CPU expert pool for L3 cache reuse",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POOL_TIMEOUT_MS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/dsv41/ds4_model.cu",
+     "line": 5311,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "3273c60b0f",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "3273c60b0f",
+   "last_date": "2026-12-16",
+   "status": "",
+   "owner": "",
+   "note": "",
    "retire_after": "",
    "retired_in": ""
   },
@@ -59120,6 +61946,11 @@
     "docs/OLDER_GPUS.md:260",
     "docs/OLDER_GPUS.md:268",
     "docs/OLDER_GPUS.md:381",
+    "docs/bench-results/2026-12-06-community-qwen4-trunk40-split-2gpu/README.md:66",
+    "docs/bench-results/2026-12-06-community-rx9070xt-qwen4-reserve1280/README.md:41",
+    "docs/bench-results/2026-12-06-community-rx9070xt-qwen4-reserve1280/README.md:115",
+    "docs/bench-results/2026-12-06-community-rx9070xt-qwen4-reserve1280/README.md:141",
+    "docs/bench-results/2026-12-06-community-rx9070xt-qwen4-reserve1280/README.md:143",
     "docs/bench-results/2026-10-07-community-gfx1150/README.md:108",
     "docs/bench-results/2026-10-07-community-v100-p100-helper/README.md:75",
     "docs/bench-results/2026-10-07-community-v100-p100-helper/README.md:84",
@@ -59136,12 +61967,7 @@
     "docs/bench-results/2026-10-09-community-rtx-5080-w7-2475x-ud-iq4xs-786k/README.md:56",
     "docs/bench-results/2026-10-09-community-rtx-5080-w7-2475x-ud-iq4xs-786k/README.md:66",
     "docs/bench-results/2026-10-12-p40-sm61-kernels/README.md:154",
-    "docs/bench-results/2026-10-20-0.2.1-idle-gpu/README.md:45",
-    "docs/bench-results/2026-12-06-community-qwen4-trunk40-split-2gpu/README.md:66",
-    "docs/bench-results/2026-12-06-community-rx9070xt-qwen4-reserve1280/README.md:41",
-    "docs/bench-results/2026-12-06-community-rx9070xt-qwen4-reserve1280/README.md:115",
-    "docs/bench-results/2026-12-06-community-rx9070xt-qwen4-reserve1280/README.md:141",
-    "docs/bench-results/2026-12-06-community-rx9070xt-qwen4-reserve1280/README.md:143"
+    "docs/bench-results/2026-10-20-0.2.1-idle-gpu/README.md:45"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -60236,7 +63062,14 @@
     "docs/OLDER_GPUS.md:227",
     "docs/ORCA_Q4_K_S.md:11",
     "docs/release-notes-0.2.0.md:59",
+    "docs/bench-results/2026-12-06-community-arc-b390-igpu-qwen4-ud-q4-k-xl/README.md:13",
+    "docs/bench-results/2026-12-06-community-arc-b390-igpu-qwen4-ud-q4-k-xl/README.md:40",
+    "docs/bench-results/2026-12-06-community-arc-b390-igpu-qwen4-ud-q4-k-xl/README.md:48",
+    "docs/bench-results/2026-12-06-community-arc-b390-igpu-qwen4-ud-q4-k-xl/README.md:51",
+    "docs/bench-results/2026-12-06-community-arc-b390-igpu-qwen4-ud-q4-k-xl/README.md:160",
     "docs/bench-results/2026-10-02-community-2x-rtx-pro-4500-engine-0.1.36/README.md:91",
+    "docs/bench-results/2026-10-09-community-gfx1151-ud-iq4xs-0.1.41/README.md:19",
+    "docs/bench-results/2026-10-09-community-gfx1151-ud-iq4xs-0.1.41/REPRODUCE.md:25",
     "docs/bench-results/2026-10-04-community-rx-7900-gre/README.md:36",
     "docs/bench-results/2026-10-04-rdna2-fp16-prompt/README.md:15",
     "docs/bench-results/2026-10-04-rdna2-helper-pcie-share/README.md:21",
@@ -60252,15 +63085,8 @@
     "docs/bench-results/2026-10-08-community-r9700-linux/REPRODUCE.md:38",
     "docs/bench-results/2026-10-09-community-2x-rx-6900xt-0.1.41/README.md:41",
     "docs/bench-results/2026-10-09-community-4x-rx-7900-xt/README.md:23",
-    "docs/bench-results/2026-10-09-community-gfx1151-ud-iq4xs-0.1.41/README.md:19",
-    "docs/bench-results/2026-10-09-community-gfx1151-ud-iq4xs-0.1.41/REPRODUCE.md:25",
     "docs/bench-results/2026-10-09-community-strix-halo-laptop-70w/README.md:14",
-    "docs/bench-results/2026-10-12-community-gfx1103/README.md:15",
-    "docs/bench-results/2026-12-06-community-arc-b390-igpu-qwen4-ud-q4-k-xl/README.md:13",
-    "docs/bench-results/2026-12-06-community-arc-b390-igpu-qwen4-ud-q4-k-xl/README.md:40",
-    "docs/bench-results/2026-12-06-community-arc-b390-igpu-qwen4-ud-q4-k-xl/README.md:48",
-    "docs/bench-results/2026-12-06-community-arc-b390-igpu-qwen4-ud-q4-k-xl/README.md:51",
-    "docs/bench-results/2026-12-06-community-arc-b390-igpu-qwen4-ud-q4-k-xl/README.md:160"
+    "docs/bench-results/2026-10-12-community-gfx1103/README.md:15"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -60327,9 +63153,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DGX_SPARK_LINUX.md:114",
     "docs/NVFP4.md:87",
-    "docs/NVFP4.md:285"
+    "docs/NVFP4.md:285",
+    "docs/DGX_SPARK_LINUX.md:114"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -60706,11 +63532,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/AMD_HIP.md:306",
     "docs/STRIX_HALO.md:139",
     "docs/STRIX_HALO.md:144",
     "docs/STRIX_HALO.md:156",
     "docs/STRIX_HALO.md:243",
+    "docs/AMD_HIP.md:306",
     "docs/bench-results/2026-10-09-community-strix-halo-laptop-70w/README.md:31"
    ],
    "first_commit": "4058aa782b",
@@ -60833,12 +63659,12 @@
    "doc_mentions": [
     "docs/GDN_CONTRACT.md:16",
     "docs/OLDER_GPUS.md:271",
+    "docs/bench-results/2026-10-07-v100-prompt-experts/README.md:29",
     "docs/bench-results/2026-10-04-community-rx7900xtx-hipblaslt-100500/README.md:36",
     "docs/bench-results/2026-10-04-community-rx7900xtx-hipblaslt-100500/README.md:63",
     "docs/bench-results/2026-10-04-rdna2-fp16-prompt/README.md:61",
     "docs/bench-results/2026-10-05-rdna2-rocblas-table/README.md:44",
     "docs/bench-results/2026-10-07-community-gfx1150/README.md:74",
-    "docs/bench-results/2026-10-07-v100-prompt-experts/README.md:29",
     "docs/bench-results/2026-10-12-p40-sm61-kernels/README.md:44"
    ],
    "first_commit": "4058aa782b",
@@ -61117,6 +63943,18 @@
    ],
    "reads": [
     {
+     "file": "engine/sycl/src/kernels/cuda/qsa_decode_attn.dp.cpp",
+     "line": 2640,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/kernels/cuda/verify_kernels.dp.cpp",
+     "line": 2193,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
      "file": "engine/sycl/src/kernels/cuda/fused_gr.dp.cpp",
      "line": 2933,
      "backend": "sycl",
@@ -61131,18 +63969,6 @@
     {
      "file": "engine/sycl/src/kernels/cuda/native_mmvq.dp.cpp",
      "line": 4077,
-     "backend": "sycl",
-     "fn": "getenv"
-    },
-    {
-     "file": "engine/sycl/src/kernels/cuda/qsa_decode_attn.dp.cpp",
-     "line": 2640,
-     "backend": "sycl",
-     "fn": "getenv"
-    },
-    {
-     "file": "engine/sycl/src/kernels/cuda/verify_kernels.dp.cpp",
-     "line": 2193,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -61537,12 +64363,6 @@
    ],
    "reads": [
     {
-     "file": "engine/sycl/src/kernels/cuda/iq_kernels.dp.cpp",
-     "line": 5697,
-     "backend": "sycl",
-     "fn": "getenv"
-    },
-    {
      "file": "engine/sycl/src/kernels/cuda/weight_permute.dp.cpp",
      "line": 402,
      "backend": "sycl",
@@ -61551,6 +64371,12 @@
     {
      "file": "engine/sycl/src/kernels/cuda/weight_permute.dp.cpp",
      "line": 425,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/kernels/cuda/iq_kernels.dp.cpp",
+     "line": 5697,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -61720,12 +64546,6 @@
    ],
    "reads": [
     {
-     "file": "engine/sycl/src/kernels/cuda/iq_kernels.dp.cpp",
-     "line": 5230,
-     "backend": "sycl",
-     "fn": "getenv"
-    },
-    {
      "file": "engine/sycl/src/kernels/cuda/weight_permute.dp.cpp",
      "line": 401,
      "backend": "sycl",
@@ -61734,6 +64554,12 @@
     {
      "file": "engine/sycl/src/kernels/cuda/weight_permute.dp.cpp",
      "line": 424,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/kernels/cuda/iq_kernels.dp.cpp",
+     "line": 5230,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -64089,6 +66915,24 @@
      "fn": "getenv"
     },
     {
+     "file": "engine/src/q4lite/q4_specmoeoff.hpp",
+     "line": 49,
+     "backend": "cuda-hip",
+     "fn": "env_tri_bool"
+    },
+    {
+     "file": "engine/src/q4lite/q4_specmoeoff.hpp",
+     "line": 51,
+     "backend": "cuda-hip",
+     "fn": "env_tri_bool"
+    },
+    {
+     "file": "engine/src/q4lite/q4_sublayer_mega.cuh",
+     "line": 101,
+     "backend": "cuda-hip",
+     "fn": "mega_env_truthy"
+    },
+    {
      "file": "engine/src/q4lite/q4_arch_switches.hpp",
      "line": 30,
      "backend": "cuda-hip",
@@ -64111,24 +66955,6 @@
      "line": 936,
      "backend": "cuda-hip",
      "fn": "getenv"
-    },
-    {
-     "file": "engine/src/q4lite/q4_specmoeoff.hpp",
-     "line": 49,
-     "backend": "cuda-hip",
-     "fn": "env_tri_bool"
-    },
-    {
-     "file": "engine/src/q4lite/q4_specmoeoff.hpp",
-     "line": 51,
-     "backend": "cuda-hip",
-     "fn": "env_tri_bool"
-    },
-    {
-     "file": "engine/src/q4lite/q4_sublayer_mega.cuh",
-     "line": 101,
-     "backend": "cuda-hip",
-     "fn": "mega_env_truthy"
     },
     {
      "file": "engine/include/strata/core/q4_arch_switch.hpp",
@@ -64189,6 +67015,24 @@
      "fn": "lsa_env_truthy"
     },
     {
+     "file": "engine/src/q4lite/q4_specmoeoff.hpp",
+     "line": 57,
+     "backend": "cuda-hip",
+     "fn": "env_tri_bool"
+    },
+    {
+     "file": "engine/src/q4lite/q4_sublayer_mega.cuh",
+     "line": 54,
+     "backend": "cuda-hip",
+     "fn": "mega_env_truthy"
+    },
+    {
+     "file": "engine/src/q4lite/q4_sublayer_mega.cuh",
+     "line": 101,
+     "backend": "cuda-hip",
+     "fn": "mega_env_truthy"
+    },
+    {
      "file": "engine/src/q4lite/q4_arch_switches.hpp",
      "line": 30,
      "backend": "cuda-hip",
@@ -64211,24 +67055,6 @@
      "line": 342,
      "backend": "cuda-hip",
      "fn": "env_truthy_local"
-    },
-    {
-     "file": "engine/src/q4lite/q4_specmoeoff.hpp",
-     "line": 57,
-     "backend": "cuda-hip",
-     "fn": "env_tri_bool"
-    },
-    {
-     "file": "engine/src/q4lite/q4_sublayer_mega.cuh",
-     "line": 54,
-     "backend": "cuda-hip",
-     "fn": "mega_env_truthy"
-    },
-    {
-     "file": "engine/src/q4lite/q4_sublayer_mega.cuh",
-     "line": 101,
-     "backend": "cuda-hip",
-     "fn": "mega_env_truthy"
     },
     {
      "file": "engine/include/strata/core/q4_arch_switch.hpp",
@@ -64487,6 +67313,12 @@
    ],
    "reads": [
     {
+     "file": "engine/src/q4lite/q4_specmoeoff.hpp",
+     "line": 89,
+     "backend": "cuda-hip",
+     "fn": "env_tri_bool"
+    },
+    {
      "file": "engine/src/q4lite/q4_mtp.cu",
      "line": 2082,
      "backend": "cuda-hip",
@@ -64497,12 +67329,6 @@
      "line": 2339,
      "backend": "cuda-hip",
      "fn": "getenv"
-    },
-    {
-     "file": "engine/src/q4lite/q4_specmoeoff.hpp",
-     "line": 89,
-     "backend": "cuda-hip",
-     "fn": "env_tri_bool"
     }
    ],
    "parse": "flag",
@@ -66067,14 +68893,14 @@
      "fn": "getenv"
     },
     {
-     "file": "engine/src/q4lite/sycl/port/q4_main.cpp",
-     "line": 611,
+     "file": "engine/src/q4lite/sycl/port/q4_model.cu",
+     "line": 125,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
-     "file": "engine/src/q4lite/sycl/port/q4_model.cu",
-     "line": 125,
+     "file": "engine/src/q4lite/sycl/port/q4_main.cpp",
+     "line": 611,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -67832,8 +70658,8 @@
    ],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/RADEON_780M.md:86",
-    "docs/STRIX_HALO.md:115"
+    "docs/STRIX_HALO.md:115",
+    "docs/RADEON_780M.md:86"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -68134,10 +70960,10 @@
    ],
    "launch_reads": [],
    "doc_mentions": [
+    "docs/STRIX_HALO.md:115",
     "docs/OLDER_GPUS.md:160",
     "docs/OLDER_GPUS.md:348",
-    "docs/RADEON_780M.md:86",
-    "docs/STRIX_HALO.md:115"
+    "docs/RADEON_780M.md:86"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -68323,20 +71149,20 @@
    ],
    "reads": [
     {
-     "file": "engine/src/core/arch_defaults_test.cpp",
-     "line": 232,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    },
-    {
-     "file": "engine/src/core/arch_defaults_test.cpp",
-     "line": 232,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    },
-    {
      "file": "engine/src/core/verify.cpp",
      "line": 387,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/core/arch_defaults_test.cpp",
+     "line": 232,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/core/arch_defaults_test.cpp",
+     "line": 232,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -68347,7 +71173,7 @@
      "fn": "getenv"
     }
    ],
-   "parse": "flag",
+   "parse": "int",
    "default_state": null,
    "code_default": null,
    "engine_sets": [],
@@ -68413,13 +71239,13 @@
    ],
    "launch_reads": [],
    "doc_mentions": [
+    "docs/STRIX_HALO.md:117",
     "docs/QWEN4_35B.md:475",
     "docs/RADEON_780M.md:87",
     "docs/release-notes-0.2.7.md:52",
-    "docs/STRIX_HALO.md:117",
+    "docs/bench-results/2026-10-09-community-gfx1151-ud-iq4xs-0.1.41/README.md:32",
     "docs/bench-results/2026-10-07-community-arc-b65-v01402/BUILD.md:92",
     "docs/bench-results/2026-10-07-community-arc-b65-v01402/QUALIFICATION.md:11",
-    "docs/bench-results/2026-10-09-community-gfx1151-ud-iq4xs-0.1.41/README.md:32",
     "docs/bench-results/2026-12-05-community-instinct-mi50-qwen4/README.md:72"
    ],
    "first_commit": "4058aa782b",
@@ -68441,15 +71267,15 @@
    ],
    "reads": [
     {
-     "file": "engine/src/core/mtp.cpp",
-     "line": 1563,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    },
-    {
      "file": "engine/src/core/verify.cpp",
      "line": 278,
      "backend": "hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/core/mtp.cpp",
+     "line": 1563,
+     "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
@@ -68461,7 +71287,7 @@
    ],
    "parse": "int",
    "default_state": null,
-   "code_default": "0",
+   "code_default": "-1",
    "engine_sets": [],
    "engine_defaults": [],
    "launch_files": [],
@@ -69322,6 +72148,12 @@
    ],
    "reads": [
     {
+     "file": "engine/src/core/verify.cpp",
+     "line": 441,
+     "backend": "cuda-hip",
+     "fn": "r9700_batch_env"
+    },
+    {
      "file": "engine/src/core/arch_defaults_test.cpp",
      "line": 66,
      "backend": "cuda-hip",
@@ -69338,15 +72170,9 @@
      "line": 69,
      "backend": "cuda-hip",
      "fn": "getenv"
-    },
-    {
-     "file": "engine/src/core/verify.cpp",
-     "line": 441,
-     "backend": "cuda-hip",
-     "fn": "r9700_batch_env"
     }
    ],
-   "parse": "flag",
+   "parse": "string",
    "default_state": "on",
    "code_default": null,
    "engine_sets": [],
@@ -69383,18 +72209,6 @@
    ],
    "reads": [
     {
-     "file": "engine/src/core/mtp.cpp",
-     "line": 1847,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    },
-    {
-     "file": "engine/src/core/mtp.cpp",
-     "line": 3479,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    },
-    {
      "file": "engine/src/core/verify.cpp",
      "line": 3167,
      "backend": "cuda-hip",
@@ -69409,6 +72223,18 @@
     {
      "file": "engine/src/core/verify.cpp",
      "line": 3730,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/core/mtp.cpp",
+     "line": 1847,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/core/mtp.cpp",
+     "line": 3479,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -69779,18 +72605,6 @@
    ],
    "reads": [
     {
-     "file": "engine/src/kernels/cuda/qsa_prompt_attn.cu",
-     "line": 3652,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    },
-    {
-     "file": "engine/src/kernels/cuda/qsa_prompt_attn.cu",
-     "line": 6219,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    },
-    {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
      "line": 4157,
      "backend": "cuda-hip",
@@ -69811,6 +72625,18 @@
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
      "line": 8448,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/kernels/cuda/qsa_prompt_attn.cu",
+     "line": 3652,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/kernels/cuda/qsa_prompt_attn.cu",
+     "line": 6219,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -73330,19 +76156,19 @@
    ],
    "reads": [
     {
-     "file": "engine/src/q4lite/q4_model.cu",
-     "line": 402,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    },
-    {
      "file": "engine/src/q4lite/q4_r9700.hpp",
      "line": 193,
      "backend": "cuda-hip",
      "fn": "env_sub"
+    },
+    {
+     "file": "engine/src/q4lite/q4_model.cu",
+     "line": 402,
+     "backend": "cuda-hip",
+     "fn": "getenv"
     }
    ],
-   "parse": "flag",
+   "parse": "string",
    "default_state": null,
    "code_default": null,
    "engine_sets": [],
@@ -75217,11 +78043,11 @@
    ],
    "launch_reads": [],
    "doc_mentions": [
+    "docs/UNSLOTH_Q4.md:39",
     "docs/AMD_HIP.md:164",
     "docs/AMD_HIP.md:166",
     "docs/DETAILS.md:899",
-    "docs/DETAILS.md:908",
-    "docs/UNSLOTH_Q4.md:39"
+    "docs/DETAILS.md:908"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -76312,8 +79138,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:329",
-    "docs/TROUBLESHOOTING.md:120"
+    "docs/TROUBLESHOOTING.md:120",
+    "docs/DETAILS.md:329"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -76596,25 +79422,25 @@
    ],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/AMD_HIP.md:282",
-    "docs/DETAILS.md:271",
-    "docs/DETAILS.md:905",
     "docs/TROUBLESHOOTING.md:279",
     "docs/UNSLOTH_Q4.md:39",
     "docs/UNSLOTH_Q4.md:178",
-    "docs/bench-results/2026-10-04-community-4090-32gb-ram-512k/README.md:13",
-    "docs/bench-results/2026-10-04-community-4090-32gb-ram-512k/README.md:76",
-    "docs/bench-results/2026-10-04-community-4090-32gb-ram-512k/README.md:105",
-    "docs/bench-results/2026-10-04-community-4090-agents-vs-dense-27b/README.md:17",
-    "docs/bench-results/2026-10-09-community-rtx-3060-0141/README.md:29",
-    "docs/bench-results/2026-10-09-community-rtx-3060-0141/README.md:201",
+    "docs/AMD_HIP.md:282",
+    "docs/DETAILS.md:271",
+    "docs/DETAILS.md:905",
     "docs/bench-results/2026-12-06-community-arc-b390-igpu-qwen4-ud-q4-k-xl/README.md:51",
     "docs/bench-results/2026-12-06-community-arc-b390-igpu-qwen4-ud-q4-k-xl/README.md:172",
     "docs/bench-results/2026-12-06-community-rx-7900-xtx-32gb-ram-qwen4-ud-q4-k-xl/README.md:10",
     "docs/bench-results/2026-12-06-community-rx-7900-xtx-32gb-ram-qwen4-ud-q4-k-xl/README.md:38",
     "docs/bench-results/2026-12-06-community-rx-7900-xtx-32gb-ram-qwen4-ud-q4-k-xl/README.md:68",
     "docs/bench-results/2026-12-06-community-rx-7900-xtx-32gb-ram-qwen4-ud-q4-k-xl/README.md:83",
-    "docs/bench-results/2026-12-06-community-rx-7900-xtx-32gb-ram-qwen4-ud-q4-k-xl/README.md:106"
+    "docs/bench-results/2026-12-06-community-rx-7900-xtx-32gb-ram-qwen4-ud-q4-k-xl/README.md:106",
+    "docs/bench-results/2026-10-04-community-4090-32gb-ram-512k/README.md:13",
+    "docs/bench-results/2026-10-04-community-4090-32gb-ram-512k/README.md:76",
+    "docs/bench-results/2026-10-04-community-4090-32gb-ram-512k/README.md:105",
+    "docs/bench-results/2026-10-04-community-4090-agents-vs-dense-27b/README.md:17",
+    "docs/bench-results/2026-10-09-community-rtx-3060-0141/README.md:29",
+    "docs/bench-results/2026-10-09-community-rtx-3060-0141/README.md:201"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -76682,11 +79508,11 @@
    ],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:286",
-    "docs/DETAILS.md:910",
     "docs/TROUBLESHOOTING.md:260",
     "docs/UNSLOTH_Q4.md:184",
     "docs/UNSLOTH_Q4.md:235",
+    "docs/DETAILS.md:286",
+    "docs/DETAILS.md:910",
     "docs/bench-results/2026-12-06-community-rx9070xt-gyro-s/README.md:34"
    ],
    "first_commit": "4058aa782b",
@@ -77551,6 +80377,8 @@
    ],
    "launch_reads": [],
    "doc_mentions": [
+    "docs/UNSLOTH_Q4.md:46",
+    "docs/UNSLOTH_Q4.md:49",
     "docs/DETAILS.md:1239",
     "docs/DETAILS.md:1250",
     "docs/DETAILS.md:1254",
@@ -77566,13 +80394,11 @@
     "docs/OLDER_GPUS.md:268",
     "docs/QUANTS.md:156",
     "docs/QUANTS.md:163",
-    "docs/UNSLOTH_Q4.md:46",
-    "docs/UNSLOTH_Q4.md:49",
+    "docs/bench-results/2026-12-06-community-rtx-4070-qwen4-35b-a3b-ud-q4-k-xl/quality/README.md:44",
     "docs/bench-results/2026-10-12-p40-sm61-kernels/README.md:154",
     "docs/bench-results/2026-10-20-0.2.1-idle-gpu/README.md:45",
     "docs/bench-results/2026-11-07-community-rtx-4060-ti-plus-rtx-3090-ud-q5-k-xl/README.md:25",
-    "docs/bench-results/2026-11-22-community-rtx-4090-qwen3-8-flash-next-unsloth-ud-iq3-xxs/README.md:24",
-    "docs/bench-results/2026-12-06-community-rtx-4070-qwen4-35b-a3b-ud-q4-k-xl/quality/README.md:44"
+    "docs/bench-results/2026-11-22-community-rtx-4090-qwen3-8-flash-next-unsloth-ud-iq3-xxs/README.md:24"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -79631,14 +82457,14 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/AMD_HIP.md:324",
-    "docs/AMD_HIP.md:486",
-    "docs/RADEON_780M.md:92",
-    "docs/RADEON_780M.md:111",
     "docs/STRIX_HALO.md:137",
     "docs/STRIX_HALO.md:142",
     "docs/STRIX_HALO.md:147",
     "docs/STRIX_HALO_WINDOWS.md:75",
+    "docs/AMD_HIP.md:324",
+    "docs/AMD_HIP.md:486",
+    "docs/RADEON_780M.md:92",
+    "docs/RADEON_780M.md:111",
     "docs/bench-results/2026-10-03-community-r9700-windows/METHOD-AND-DISCLOSURES.md:173",
     "docs/bench-results/2026-10-03-community-r9700-windows/README.md:287",
     "docs/bench-results/2026-10-03-community-rx7900xtx-rocm102-nightly/README.md:29",
@@ -79997,6 +82823,12 @@
    ],
    "reads": [
     {
+     "file": "engine/src/core/verify.cpp",
+     "line": 496,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
      "file": "engine/src/core/arch_defaults_test.cpp",
      "line": 175,
      "backend": "cuda-hip",
@@ -80039,12 +82871,6 @@
      "fn": "getenv"
     },
     {
-     "file": "engine/src/core/verify.cpp",
-     "line": 496,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    },
-    {
      "file": "engine/sycl/src/core/verify.cpp",
      "line": 283,
      "backend": "sycl",
@@ -80081,6 +82907,12 @@
    ],
    "launch_reads": [],
    "doc_mentions": [
+    "docs/STRIX_HALO.md:118",
+    "docs/STRIX_HALO.md:231",
+    "docs/STRIX_HALO_WINDOWS.md:64",
+    "docs/STRIX_HALO_WINDOWS.md:89",
+    "docs/STRIX_HALO_WINDOWS.md:94",
+    "docs/STRIX_HALO_WINDOWS.md:111",
     "docs/AMD_HIP.md:289",
     "docs/AMD_HIP.md:294",
     "docs/AMD_HIP.md:307",
@@ -80088,12 +82920,6 @@
     "docs/DETAILS.md:1509",
     "docs/NVIDIA_V100.md:57",
     "docs/RADEON_780M.md:87",
-    "docs/STRIX_HALO.md:118",
-    "docs/STRIX_HALO.md:231",
-    "docs/STRIX_HALO_WINDOWS.md:64",
-    "docs/STRIX_HALO_WINDOWS.md:89",
-    "docs/STRIX_HALO_WINDOWS.md:94",
-    "docs/STRIX_HALO_WINDOWS.md:111",
     "docs/bench-results/COMMUNITY.md:53",
     "docs/bench-results/2026-10-04-community-rx-6800-windows/README.md:20",
     "docs/bench-results/2026-10-04-community-rx-6800-windows/README.md:29",
@@ -80259,11 +83085,11 @@
     "docs/DETAILS.md:1510",
     "docs/DETAILS.md:1511",
     "docs/DETAILS.md:1759",
-    "docs/DGX_SPARK_LINUX.md:116",
     "docs/NVIDIA_V100.md:57",
     "docs/OLDER_GPUS.md:150",
     "docs/QWEN4_35B.md:473",
     "docs/QWEN4_35B.md:476",
+    "docs/DGX_SPARK_LINUX.md:116",
     "docs/bench-results/2026-12-06-community-rx-6900-xt-qwen4-35b-a3b-q6k-384k/README.md:68",
     "docs/bench-results/2026-12-06-community-rx-6900-xt-qwen4-35b-a3b-q6k-384k/README.md:135"
    ],
@@ -80790,15 +83616,15 @@
      "fn": "getenv"
     },
     {
-     "file": "engine/include/strata/core/nv8211.hpp",
-     "line": 93,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    },
-    {
      "file": "engine/include/strata/core/sm120_series.hpp",
      "line": 35,
      "backend": "cuda",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/include/strata/core/nv8211.hpp",
+     "line": 93,
+     "backend": "cuda-hip",
      "fn": "getenv"
     }
    ],
@@ -80886,15 +83712,15 @@
      "fn": "getenv"
     },
     {
-     "file": "engine/include/strata/core/nv8211.hpp",
-     "line": 94,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    },
-    {
      "file": "engine/include/strata/core/sm120_series.hpp",
      "line": 84,
      "backend": "cuda",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/include/strata/core/nv8211.hpp",
+     "line": 94,
+     "backend": "cuda-hip",
      "fn": "getenv"
     }
    ],
@@ -81268,19 +84094,19 @@
    ],
    "reads": [
     {
-     "file": "engine/include/strata/core/nv8211.hpp",
-     "line": 96,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    },
-    {
      "file": "engine/include/strata/core/sm120_series.hpp",
      "line": 75,
      "backend": "cuda",
      "fn": "getenv"
+    },
+    {
+     "file": "engine/include/strata/core/nv8211.hpp",
+     "line": 96,
+     "backend": "cuda-hip",
+     "fn": "getenv"
     }
    ],
-   "parse": "string",
+   "parse": "int",
    "default_state": null,
    "code_default": null,
    "engine_sets": [],
@@ -81385,14 +84211,14 @@
      "fn": "getenv"
     },
     {
-     "file": "engine/src/kernels/cuda/native_bf16.cu",
-     "line": 404,
+     "file": "engine/src/kernels/cuda/verify_kernels.cu",
+     "line": 2206,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
-     "file": "engine/src/kernels/cuda/verify_kernels.cu",
-     "line": 2206,
+     "file": "engine/src/kernels/cuda/native_bf16.cu",
+     "line": 404,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -81468,8 +84294,8 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/DETAILS.md:1509",
-    "docs/DGX_SPARK_LINUX.md:125",
-    "docs/NVIDIA_V100.md:57"
+    "docs/NVIDIA_V100.md:57",
+    "docs/DGX_SPARK_LINUX.md:125"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -81926,10 +84752,10 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/DETAILS.md:667",
-    "docs/DGX_SPARK_LINUX.md:117",
-    "docs/DGX_SPARK_LINUX.md:141",
     "docs/QWEN4_35B.md:460",
-    "docs/QWEN4_35B.md:478"
+    "docs/QWEN4_35B.md:478",
+    "docs/DGX_SPARK_LINUX.md:117",
+    "docs/DGX_SPARK_LINUX.md:141"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -83890,9 +86716,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
+    "docs/UNSLOTH_Q4.md:234",
     "docs/DETAILS.md:1234",
     "docs/INTEL.md:45",
-    "docs/UNSLOTH_Q4.md:234",
     "docs/bench-results/2026-10-01-community-rtx-5090-5950x/README.md:7",
     "docs/bench-results/2026-10-01-community-rtx-5090-5950x/README.md:67",
     "docs/bench-results/2026-10-05-community-arc-b65/BUILD.md:94",
@@ -87368,9 +90194,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
+    "docs/TROUBLESHOOTING.md:252",
     "docs/AMD_HIP.md:332",
-    "docs/DETAILS.md:1306",
-    "docs/TROUBLESHOOTING.md:252"
+    "docs/DETAILS.md:1306"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -87714,24 +90540,6 @@
      "fn": "getenv"
     },
     {
-     "file": "engine/sycl/src/prefill/bmg_direct_experts.cpp",
-     "line": 228,
-     "backend": "sycl",
-     "fn": "getenv"
-    },
-    {
-     "file": "engine/sycl/src/prefill/bmg_direct_experts.cpp",
-     "line": 238,
-     "backend": "sycl",
-     "fn": "getenv"
-    },
-    {
-     "file": "engine/sycl/src/prefill/bmg_gate_up.cpp",
-     "line": 273,
-     "backend": "sycl",
-     "fn": "getenv"
-    },
-    {
      "file": "engine/sycl/src/prefill/prefill.cpp",
      "line": 3145,
      "backend": "sycl",
@@ -87752,6 +90560,24 @@
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
      "line": 6645,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/prefill/bmg_direct_experts.cpp",
+     "line": 228,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/prefill/bmg_direct_experts.cpp",
+     "line": 238,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/prefill/bmg_gate_up.cpp",
+     "line": 273,
      "backend": "sycl",
      "fn": "getenv"
     },
@@ -87970,11 +90796,11 @@
    ],
    "launch_reads": [],
    "doc_mentions": [
+    "docs/STRIX_HALO.md:116",
     "docs/DETAILS.md:1509",
     "docs/NVIDIA_V100.md:57",
     "docs/NVIDIA_V100.md:80",
-    "docs/RADEON_780M.md:87",
-    "docs/STRIX_HALO.md:116"
+    "docs/RADEON_780M.md:87"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -88164,9 +90990,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
+    "docs/STRIX_HALO.md:31",
     "docs/INTEL.md:451",
-    "docs/INTEL_ARC.md:188",
-    "docs/STRIX_HALO.md:31"
+    "docs/INTEL_ARC.md:188"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -88314,8 +91140,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/release-notes-0.2.2.md:16",
-    "docs/STRIX_HALO.md:169"
+    "docs/STRIX_HALO.md:169",
+    "docs/release-notes-0.2.2.md:16"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -88360,6 +91186,12 @@
      "fn": "getenv"
     },
     {
+     "file": "engine/sycl/src/core/pinned.dp.cpp",
+     "line": 747,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
      "file": "engine/sycl/src/core/expert_source.cpp",
      "line": 406,
      "backend": "sycl",
@@ -88368,12 +91200,6 @@
     {
      "file": "engine/sycl/src/core/expert_source.cpp",
      "line": 1124,
-     "backend": "sycl",
-     "fn": "getenv"
-    },
-    {
-     "file": "engine/sycl/src/core/pinned.dp.cpp",
-     "line": 747,
      "backend": "sycl",
      "fn": "getenv"
     },
@@ -88393,8 +91219,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/QUANTS.md:139",
     "docs/TROUBLESHOOTING.md:268",
+    "docs/QUANTS.md:139",
     "docs/bench-results/2026-10-01-community-rtx-5090-5950x/README.md:9",
     "docs/bench-results/2026-10-01-community-rtx-5090-5950x/README.md:15",
     "docs/bench-results/2026-10-01-community-rtx-5090-5950x/README.md:67",
@@ -88943,18 +91769,6 @@
    ],
    "reads": [
     {
-     "file": "engine/src/core/expert_source.cpp",
-     "line": 5884,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    },
-    {
-     "file": "engine/src/core/expert_source.cpp",
-     "line": 7639,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    },
-    {
      "file": "engine/src/core/verify.cpp",
      "line": 1744,
      "backend": "cuda-hip",
@@ -88963,6 +91777,18 @@
     {
      "file": "engine/src/core/verify.cpp",
      "line": 1751,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/core/expert_source.cpp",
+     "line": 5884,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/core/expert_source.cpp",
+     "line": 7639,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -89056,6 +91882,12 @@
    ],
    "reads": [
     {
+     "file": "engine/src/core/verify.cpp",
+     "line": 1743,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
      "file": "engine/src/core/expert_source.cpp",
      "line": 5883,
      "backend": "cuda-hip",
@@ -89068,26 +91900,20 @@
      "fn": "getenv"
     },
     {
-     "file": "engine/src/core/verify.cpp",
-     "line": 1743,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    },
-    {
      "file": "engine/src/program/generate.cpp",
      "line": 5359,
      "backend": "cuda-hip",
      "fn": "set_rdna23_env"
     },
     {
-     "file": "engine/sycl/src/core/expert_source.cpp",
-     "line": 2742,
+     "file": "engine/sycl/src/core/verify.cpp",
+     "line": 972,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
-     "file": "engine/sycl/src/core/verify.cpp",
-     "line": 972,
+     "file": "engine/sycl/src/core/expert_source.cpp",
+     "line": 2742,
      "backend": "sycl",
      "fn": "getenv"
     },
@@ -89360,12 +92186,6 @@
    ],
    "reads": [
     {
-     "file": "engine/src/core/mtp.cpp",
-     "line": 1509,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    },
-    {
      "file": "engine/src/core/verify.cpp",
      "line": 4944,
      "backend": "hip",
@@ -89381,6 +92201,12 @@
      "file": "engine/src/core/verify.cpp",
      "line": 4983,
      "backend": "cuda",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/core/mtp.cpp",
+     "line": 1509,
+     "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
@@ -89972,6 +92798,45 @@
    "status": "opt-in",
    "owner": "core",
    "note": "[auto] documented for users (docs/DETAILS.md:1541), 1 more",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_VRAM_LATE_MB",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/dsv41/ds4_model.cu",
+     "line": 9233,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/include/strata/dsv41/vram_late.hpp",
+     "line": 97,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "3273c60b0f",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "3273c60b0f",
+   "last_date": "2026-12-16",
+   "status": "",
+   "owner": "",
+   "note": "",
    "retire_after": "",
    "retired_in": ""
   },
