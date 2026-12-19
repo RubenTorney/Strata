@@ -1,0 +1,60 @@
+# syntax=docker/dockerfile:1
+#
+# NemoChonk on AMD Radeon: the standalone `strata-nemochonk` engine, plus the Strata
+# terminal/serve tree that drives it over `--serve`.
+#
+# Why a separate recipe instead of Dockerfile.hip: the main engine's STRATA_BUILD_NEMOCHONK option
+# requires native NVIDIA CUDA (engine/CMakeLists.txt refuses it under HIP), so on AMD this model runs
+# from engine/src/nemochonk's own CMake project, which carries its own NEMOCHONK_HIP option.
+#
+# Build:
+#   docker build -f Dockerfile.nemochonk-hip -t strata:nemochonk-hip .
+#   docker build -f Dockerfile.nemochonk-hip --build-arg HIP_ARCHITECTURES=gfx1100 -t strata:nemochonk-hip .
+#
+# Run (engine only):
+#   docker run --rm --device /dev/kfd --device /dev/dri --ulimit memlock=-1 -p 8080:8080 \
+#     -v <models>:/models strata:nemochonk-hip \
+#     strata-nemochonk --model /models/NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE.gguf \
+#       --ctx 393216 --host 0.0.0.0 --port 8080 --cpu-threads 12 --reasoning max
+#
+# Run under Strata's server (what the pool member does, for /health and /metrics/prometheus):
+#   python3 /opt/strata/terminal/serve/server.py --engine strata --config <config.json> \
+#     --host 0.0.0.0 --port 8080 --no-api-key
+#
+# Prompt-prefix reuse is opt-in (STRATA_NC_PREFIX_CACHE=1): the snapshots it restores outlive the
+# request that wrote them, so by default each request starts from a clean state. see patch 0015.
+ARG ROCM_IMAGE=rocm/dev-ubuntu-24.04:7.14.1-full
+FROM ${ROCM_IMAGE}
+
+ARG HIP_ARCHITECTURES=gfx1100
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      build-essential cmake ninja-build git ca-certificates python3 \
+ && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /opt/strata-src
+# The whole tree, because the CMake project reads engine/CMakeLists.txt for its version and
+# src/quant for the S*_K codecs it reuses.
+COPY . /opt/strata-src
+
+RUN cmake -S engine/src/nemochonk -B build-nemochonk -G Ninja \
+      -DCMAKE_BUILD_TYPE=Release \
+      -DNEMOCHONK_HIP=ON \
+      -DCMAKE_HIP_ARCHITECTURES=${HIP_ARCHITECTURES} \
+      -DCMAKE_PREFIX_PATH=/opt/rocm \
+ && cmake --build build-nemochonk -j"$(nproc)" --target strata-nemochonk nc_unit_test \
+ && install -m 0755 build-nemochonk/strata-nemochonk /usr/local/bin/strata-nemochonk \
+ && install -m 0755 build-nemochonk/nc_unit_test /usr/local/bin/nc_unit_test \
+ && rm -rf build-nemochonk
+
+# Strata's server layer: nemochonk_kind.py detects the engine by its exe name and speaks --serve.
+RUN mkdir -p /opt/strata \
+ && cp -r /opt/strata-src/terminal /opt/strata/terminal
+ENV PYTHONPATH=/opt/strata/terminal
+# ROCm's runtime libraries live outside the loader's default path in this base.
+ENV LD_LIBRARY_PATH=/opt/rocm/lib
+
+# A member that boots while the previous one still holds the card dies on cudaMalloc, so put the
+# preflight in front of the engine: `docker run ... <image> wait-for-vram -- strata-nemochonk ...`
+# (the fleet member does exactly that).
+ENTRYPOINT ["/usr/local/bin/strata-nemochonk"]
