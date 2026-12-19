@@ -29,7 +29,7 @@ FROM ${ROCM_IMAGE}
 ARG HIP_ARCHITECTURES=gfx1100
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      build-essential cmake ninja-build git ca-certificates python3 \
+      build-essential cmake ninja-build git ca-certificates python3 python3-jinja2 \
  && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /opt/strata-src
