@@ -1479,12 +1479,96 @@ __global__ void k_gdp_conv1d_silu_qkv(
     st[2] = nc_f32_to_bf16_dev(s2);
 }
 
+__global__ void k_gdp_conv1d_silu_qkv_parallel(
+    const __nv_bfloat16* __restrict__ q_in, __nv_bfloat16* __restrict__ q_out, const __nv_bfloat16* __restrict__ q_st, const __nv_bfloat16* __restrict__ q_w, int dq,
+    const __nv_bfloat16* __restrict__ k_in, __nv_bfloat16* __restrict__ k_out, const __nv_bfloat16* __restrict__ k_st, const __nv_bfloat16* __restrict__ k_w, int dk,
+    const __nv_bfloat16* __restrict__ v_in, __nv_bfloat16* __restrict__ v_out, const __nv_bfloat16* __restrict__ v_st, const __nv_bfloat16* __restrict__ v_w, int dv,
+    int T) {
+    const int g = blockIdx.x * blockDim.x + threadIdx.x;
+    const int t0 = blockIdx.y * 16;
+    const __nv_bfloat16* in;
+    __nv_bfloat16* out;
+    const __nv_bfloat16* conv_state;
+    const __nv_bfloat16* conv_w;
+    int c, C;
+    if (g < dq) {
+        in = q_in; out = q_out; conv_state = q_st; conv_w = q_w; c = g; C = dq;
+    } else if (g < dq + dk) {
+        in = k_in; out = k_out; conv_state = k_st; conv_w = k_w; c = g - dq; C = dk;
+    } else if (g < dq + dk + dv) {
+        in = v_in; out = v_out; conv_state = v_st; conv_w = v_w; c = g - dq - dk; C = dv;
+    } else {
+        return;
+    }
+    if (t0 >= T) return;
+
+    const __nv_bfloat16* w = conv_w + (int64_t)c * 4;
+    const float w0 = nc_bf16_to_f32_dev(w[0]);
+    const float w1 = nc_bf16_to_f32_dev(w[1]);
+    const float w2 = nc_bf16_to_f32_dev(w[2]);
+    const float w3 = nc_bf16_to_f32_dev(w[3]);
+
+    float s0, s1, s2;
+    if (t0 >= 3) {
+        s0 = nc_bf16_to_f32_dev(in[(int64_t)(t0 - 3) * C + c]);
+        s1 = nc_bf16_to_f32_dev(in[(int64_t)(t0 - 2) * C + c]);
+        s2 = nc_bf16_to_f32_dev(in[(int64_t)(t0 - 1) * C + c]);
+    } else {
+        const __nv_bfloat16* st = conv_state + (int64_t)c * 3;
+        s0 = nc_bf16_to_f32_dev(st[0]);
+        s1 = nc_bf16_to_f32_dev(st[1]);
+        s2 = nc_bf16_to_f32_dev(st[2]);
+    }
+    const int t1 = min(T, t0 + 16);
+    for (int t = t0; t < t1; ++t) {
+        const float x = nc_bf16_to_f32_dev(in[(int64_t)t * C + c]);
+        const float y = fmaf(s0, w0, fmaf(s1, w1, fmaf(s2, w2, x * w3)));
+        out[(int64_t)t * C + c] = nc_f32_to_bf16_dev(d_silu(y));
+        s0 = s1; s1 = s2; s2 = x;
+    }
+}
+
+__global__ void k_gdp_conv1d_state_qkv(
+    const __nv_bfloat16* __restrict__ q_in, __nv_bfloat16* __restrict__ q_st, int dq,
+    const __nv_bfloat16* __restrict__ k_in, __nv_bfloat16* __restrict__ k_st, int dk,
+    const __nv_bfloat16* __restrict__ v_in, __nv_bfloat16* __restrict__ v_st, int dv,
+    int T) {
+    const int g = blockIdx.x * blockDim.x + threadIdx.x;
+    const __nv_bfloat16* in;
+    __nv_bfloat16* st;
+    int c, C;
+    if (g < dq) {
+        in = q_in; st = q_st; c = g; C = dq;
+    } else if (g < dq + dk) {
+        in = k_in; st = k_st; c = g - dq; C = dk;
+    } else if (g < dq + dk + dv) {
+        in = v_in; st = v_st; c = g - dq - dk; C = dv;
+    } else {
+        return;
+    }
+    __nv_bfloat16* s = st + (int64_t)c * 3;
+    const __nv_bfloat16 x0 = (T >= 3) ? in[(int64_t)(T - 3) * C + c] : ((T == 2) ? s[2] : s[1]);
+    const __nv_bfloat16 x1 = (T >= 2) ? in[(int64_t)(T - 2) * C + c] : s[2];
+    const __nv_bfloat16 x2 = in[(int64_t)(T - 1) * C + c];
+    s[0] = x0; s[1] = x1; s[2] = x2;
+}
+
 void nc_gdp_conv1d_silu_qkv(const __nv_bfloat16* q_in, __nv_bfloat16* q_out, __nv_bfloat16* q_st, const __nv_bfloat16* q_w, int dq,
                             const __nv_bfloat16* k_in, __nv_bfloat16* k_out, __nv_bfloat16* k_st, const __nv_bfloat16* k_w, int dk,
                             const __nv_bfloat16* v_in, __nv_bfloat16* v_out, __nv_bfloat16* v_st, const __nv_bfloat16* v_w, int dv,
                             int T, cudaStream_t stream,
                             __nv_bfloat16* q_hist, __nv_bfloat16* k_hist, __nv_bfloat16* v_hist) {
     int tot = dq + dk + dv;
+    if (T >= 32 && q_hist == nullptr && k_hist == nullptr && v_hist == nullptr) {
+        dim3 grid((tot + 255) / 256, (T + 15) / 16);
+        k_gdp_conv1d_silu_qkv_parallel<<<grid, 256, 0, stream>>>(
+            q_in, q_out, q_st, q_w, dq,
+            k_in, k_out, k_st, k_w, dk,
+            v_in, v_out, v_st, v_w, dv, T);
+        k_gdp_conv1d_state_qkv<<<(tot + 255) / 256, 256, 0, stream>>>(
+            q_in, q_st, dq, k_in, k_st, dk, v_in, v_st, dv, T);
+        return;
+    }
     k_gdp_conv1d_silu_qkv<<<(tot + 255) / 256, 256, 0, stream>>>(
         q_in, q_out, q_st, q_w, dq,
         k_in, k_out, k_st, k_w, dk,
