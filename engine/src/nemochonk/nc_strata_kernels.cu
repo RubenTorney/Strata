@@ -2089,11 +2089,11 @@ k_strata_bf16_fwht128(const __nv_bfloat16* __restrict__ in_bf16,
 }
 
 #if !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
-__device__ __forceinline__ void d_load_strata_w_tile32(
+__device__ __forceinline__ void d_load_strata_w_tile64(
     uint8_t code, const uint8_t* __restrict__ w_ptr,
-    const uint2 s_e8p[256], __nv_bfloat16 s_W[32][32],
+    const uint2 s_e8p[256], __nv_bfloat16 s_W[64][32],
     int row0, int out_dim, int in_dim, int blk, int tid) {
-    const int rr   = tid >> 1;  // 0..31
+    const int rr   = tid >> 1;  // 0..63
     const int half = tid & 1;   // 0..1 (16 weights/thread)
     const int gr   = row0 + rr;
     if (gr >= out_dim) {
@@ -2155,7 +2155,7 @@ __device__ __forceinline__ void d_load_strata_w_tile32(
 }
 #endif
 
-__global__ void __launch_bounds__(64)
+__global__ void __launch_bounds__(128)
 k_strata_tc_w1_grouped(const NcStrataMoeGroup* __restrict__ groups, int n_groups,
                        const int32_t* __restrict__ tok_ids,
                        const __nv_bfloat16* __restrict__ latent_bf16,
@@ -2169,7 +2169,7 @@ k_strata_tc_w1_grouped(const NcStrataMoeGroup* __restrict__ groups, int n_groups
     const uint8_t* w1_ptr    = groups[gi].w1_ptr;
     const int      tok_start = groups[gi].tok_start;
     const int      cnt       = groups[gi].tok_count;
-    const int      row0      = blockIdx.x * 32;
+    const int      row0      = blockIdx.x * 64;
     const int      tid       = threadIdx.x;
     const int      wid       = tid >> 5;
     if (row0 >= inter_dim || cnt <= 0) return;
@@ -2179,13 +2179,13 @@ k_strata_tc_w1_grouped(const NcStrataMoeGroup* __restrict__ groups, int n_groups
     if (tid < cnt) s_toks[tid] = tok_ids[tok_start + tid];
     if (w1_code == 7) {
         #pragma unroll
-        for (int i = tid; i < 256; i += 64) s_e8p[i] = c_nc_e8p_u2[i];
+        for (int i = tid; i < 256; i += 128) s_e8p[i] = c_nc_e8p_u2[i];
     }
     __syncthreads();
 
     __shared__ __nv_bfloat16 s_A[4][16][32];
-    __shared__ __nv_bfloat16 s_W[32][32];
-    __shared__ float         s_C[16][32];
+    __shared__ __nv_bfloat16 s_W[64][32];
+    __shared__ float         s_C[16][64];
 
     const __nv_bfloat16* x_src = (w1_code == 9) ? latent_bf16 : latent_fwht_bf16;
     const int n_blocks = latent_dim >> 5;
@@ -2197,17 +2197,21 @@ k_strata_tc_w1_grouped(const NcStrataMoeGroup* __restrict__ groups, int n_groups
         nvcuda::wmma::fill_fragment(c_frag[s], 0.0f);
     }
 
-    const int a_r = tid >> 2;
-    const int a_c = (tid & 3) << 3;
+    const int a_r = tid >> 2;        // 0..31
+    const int a_c = (tid & 3) << 3;  // 0,8,16,24
     for (int blk = 0; blk < n_blocks; ++blk) {
-        d_load_strata_w_tile32(w1_code, w1_ptr, s_e8p, s_W, row0, inter_dim, latent_dim, blk, tid);
-        for (int s = 0; s < n_tiles; ++s) {
-            const int t_idx = s * 16 + a_r;
-            if (t_idx < cnt) {
-                *reinterpret_cast<uint4*>(&s_A[s][a_r][a_c]) = __ldg(reinterpret_cast<const uint4*>(
-                    x_src + (int64_t)s_toks[t_idx] * latent_dim + blk * 32 + a_c));
-            } else {
-                *reinterpret_cast<uint4*>(&s_A[s][a_r][a_c]) = make_uint4(0, 0, 0, 0);
+        d_load_strata_w_tile64(w1_code, w1_ptr, s_e8p, s_W, row0, inter_dim, latent_dim, blk, tid);
+        for (int s = 0; s < n_tiles; s += 2) {
+            const int tile_idx = s + (a_r >> 4);
+            const int tile_r   = a_r & 15;
+            const int t_idx    = s * 16 + a_r;
+            if (tile_idx < n_tiles) {
+                if (t_idx < cnt) {
+                    *reinterpret_cast<uint4*>(&s_A[tile_idx][tile_r][a_c]) = __ldg(reinterpret_cast<const uint4*>(
+                        x_src + (int64_t)s_toks[t_idx] * latent_dim + blk * 32 + a_c));
+                } else {
+                    *reinterpret_cast<uint4*>(&s_A[tile_idx][tile_r][a_c]) = make_uint4(0, 0, 0, 0);
+                }
             }
         }
         __syncthreads();
@@ -2228,12 +2232,12 @@ k_strata_tc_w1_grouped(const NcStrataMoeGroup* __restrict__ groups, int n_groups
     for (int s = 0; s < n_tiles; ++s) {
         const int t0 = s * 16;
         const int tc = (cnt - t0 < 16) ? (cnt - t0) : 16;
-        nvcuda::wmma::store_matrix_sync(&s_C[0][wid * 16], c_frag[s], 32, nvcuda::wmma::mem_row_major);
+        nvcuda::wmma::store_matrix_sync(&s_C[0][wid * 16], c_frag[s], 64, nvcuda::wmma::mem_row_major);
         __syncthreads();
 
-        for (int idx = tid; idx < tc * 32; idx += 64) {
-            const int r = idx >> 5;
-            const int c = idx & 31;
+        for (int idx = tid; idx < tc * 64; idx += 128) {
+            const int r = idx >> 6;
+            const int c = idx & 63;
             if (row0 + c < inter_dim) {
                 inter_bf16[(int64_t)(tok_start + t0 + r) * inter_dim + row0 + c] =
                     __float2bfloat16(d_clamped_relu2_strata(s_C[r][c], clamp_scale, inv_clamp));
@@ -2247,7 +2251,7 @@ k_strata_tc_w1_grouped(const NcStrataMoeGroup* __restrict__ groups, int n_groups
 #endif
 }
 
-__global__ void __launch_bounds__(64)
+__global__ void __launch_bounds__(128)
 k_strata_tc_w2_grouped(const NcStrataMoeGroup* __restrict__ groups, int n_groups,
                        const int32_t* __restrict__ tok_ids,
                        const float* __restrict__ tok_wts,
@@ -2262,7 +2266,7 @@ k_strata_tc_w2_grouped(const NcStrataMoeGroup* __restrict__ groups, int n_groups
     const uint8_t* w2_ptr    = groups[gi].w2_ptr;
     const int      tok_start = groups[gi].tok_start;
     const int      cnt       = groups[gi].tok_count;
-    const int      row0      = blockIdx.x * 32;
+    const int      row0      = blockIdx.x * 64;
     const int      tid       = threadIdx.x;
     const int      wid       = tid >> 5;
     if (row0 >= latent_dim || cnt <= 0) return;
@@ -2276,13 +2280,13 @@ k_strata_tc_w2_grouped(const NcStrataMoeGroup* __restrict__ groups, int n_groups
     }
     if (w2_code == 7) {
         #pragma unroll
-        for (int i = tid; i < 256; i += 64) s_e8p[i] = c_nc_e8p_u2[i];
+        for (int i = tid; i < 256; i += 128) s_e8p[i] = c_nc_e8p_u2[i];
     }
     __syncthreads();
 
     __shared__ __nv_bfloat16 s_A[4][16][32];
-    __shared__ __nv_bfloat16 s_W[32][32];
-    __shared__ float         s_C[16][32];
+    __shared__ __nv_bfloat16 s_W[64][32];
+    __shared__ float         s_C[16][64];
 
     const __nv_bfloat16* x_src = (w2_code == 9) ? inter_bf16 : inter_fwht_bf16;
     const int n_blocks = inter_dim >> 5;
@@ -2297,14 +2301,18 @@ k_strata_tc_w2_grouped(const NcStrataMoeGroup* __restrict__ groups, int n_groups
     const int a_r = tid >> 2;
     const int a_c = (tid & 3) << 3;
     for (int blk = 0; blk < n_blocks; ++blk) {
-        d_load_strata_w_tile32(w2_code, w2_ptr, s_e8p, s_W, row0, latent_dim, inter_dim, blk, tid);
-        for (int s = 0; s < n_tiles; ++s) {
-            const int t_idx = s * 16 + a_r;
-            if (t_idx < cnt) {
-                *reinterpret_cast<uint4*>(&s_A[s][a_r][a_c]) = __ldg(reinterpret_cast<const uint4*>(
-                    x_src + (int64_t)(tok_start + t_idx) * inter_dim + blk * 32 + a_c));
-            } else {
-                *reinterpret_cast<uint4*>(&s_A[s][a_r][a_c]) = make_uint4(0, 0, 0, 0);
+        d_load_strata_w_tile64(w2_code, w2_ptr, s_e8p, s_W, row0, latent_dim, inter_dim, blk, tid);
+        for (int s = 0; s < n_tiles; s += 2) {
+            const int tile_idx = s + (a_r >> 4);
+            const int tile_r   = a_r & 15;
+            const int t_idx    = s * 16 + a_r;
+            if (tile_idx < n_tiles) {
+                if (t_idx < cnt) {
+                    *reinterpret_cast<uint4*>(&s_A[tile_idx][tile_r][a_c]) = __ldg(reinterpret_cast<const uint4*>(
+                        x_src + (int64_t)(tok_start + t_idx) * inter_dim + blk * 32 + a_c));
+                } else {
+                    *reinterpret_cast<uint4*>(&s_A[tile_idx][tile_r][a_c]) = make_uint4(0, 0, 0, 0);
+                }
             }
         }
         __syncthreads();
@@ -2325,12 +2333,12 @@ k_strata_tc_w2_grouped(const NcStrataMoeGroup* __restrict__ groups, int n_groups
     for (int s = 0; s < n_tiles; ++s) {
         const int t0 = s * 16;
         const int tc = (cnt - t0 < 16) ? (cnt - t0) : 16;
-        nvcuda::wmma::store_matrix_sync(&s_C[0][wid * 16], c_frag[s], 32, nvcuda::wmma::mem_row_major);
+        nvcuda::wmma::store_matrix_sync(&s_C[0][wid * 16], c_frag[s], 64, nvcuda::wmma::mem_row_major);
         __syncthreads();
 
-        for (int idx = tid; idx < tc * 32; idx += 64) {
-            const int r = idx >> 5;
-            const int c = idx & 31;
+        for (int idx = tid; idx < tc * 64; idx += 128) {
+            const int r = idx >> 6;
+            const int c = idx & 63;
             if (row0 + c < latent_dim) {
                 atomicAdd(&latent_accum[(int64_t)s_toks[t0 + r] * latent_dim + row0 + c], s_wts[t0 + r] * s_C[r][c]);
             }
@@ -2523,8 +2531,8 @@ void nc_strata_moe_grouped_gpu(const NcStrataMoeGroup* d_groups, int n_groups, i
 
         auto* inter_bf16      = reinterpret_cast<__nv_bfloat16*>(inter_f32);
         auto* inter_fwht_bf16 = inter_bf16 + (size_t)total_tasks * (size_t)inter_dim;
-        dim3 g1((inter_dim + 31) / 32, n_groups);
-        k_strata_tc_w1_grouped<<<g1, 64, 0, stream>>>(
+        dim3 g1((inter_dim + 63) / 64, n_groups);
+        k_strata_tc_w1_grouped<<<g1, 128, 0, stream>>>(
             d_groups, n_groups, d_tok_ids, latent_bf16, lat_fwht_bf16, inter_bf16,
             latent_dim, inter_dim, clamp_scale, inv_clamp);
         if (any_w2_fwht) {
@@ -2532,8 +2540,8 @@ void nc_strata_moe_grouped_gpu(const NcStrataMoeGroup* d_groups, int n_groups, i
             k_strata_bf16_fwht128<<<(n_int_blk + 3) / 4, 128, 0, stream>>>(
                 inter_bf16, inter_fwht_bf16, n_int_blk);
         }
-        dim3 g2((latent_dim + 31) / 32, n_groups);
-        k_strata_tc_w2_grouped<<<g2, 64, 0, stream>>>(
+        dim3 g2((latent_dim + 63) / 64, n_groups);
+        k_strata_tc_w2_grouped<<<g2, 128, 0, stream>>>(
             d_groups, n_groups, d_tok_ids, d_tok_wts, inter_bf16, inter_fwht_bf16,
             latent_accum, latent_dim, inter_dim);
         return;
