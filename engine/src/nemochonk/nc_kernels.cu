@@ -1903,8 +1903,21 @@ bool nc_gdp_wy_prefill(cublasHandle_t cublas, void* workspace, size_t workspace_
     cublasSetStream(cublas, stream);
     constexpr long long stride = (long long)(sizeof(GdpWyBlock) / sizeof(float));
     const float one = 1.0f, zero = 0.0f;
+    const int sm = current_device_sm();
     auto mm = [&](int M, int N, int K, const float* A, int lda, const float* Bp, int ldb,
                   float* C, int ldc, int batch, bool tr, bool add, bool state) -> cublasStatus_t {
+#if !defined(STRATA_USE_HIP)
+        if (sm >= 120) {
+            return cublasGemmStridedBatchedEx(
+                cublas, tr ? CUBLAS_OP_T : CUBLAS_OP_N, CUBLAS_OP_N,
+                N, M, K, &one,
+                Bp, CUDA_R_32F, ldb, state ? 8192LL : stride,
+                A,  CUDA_R_32F, lda, stride,
+                add ? &one : &zero,
+                C,  CUDA_R_32F, ldc, stride, batch,
+                CUBLAS_COMPUTE_32F_FAST_TF32, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+        }
+#endif
         return cublasSgemmStridedBatched(
             cublas, tr ? CUBLAS_OP_T : CUBLAS_OP_N, CUBLAS_OP_N,
             N, M, K, &one,
