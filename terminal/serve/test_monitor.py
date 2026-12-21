@@ -255,6 +255,26 @@ class ConversationCacheCard(unittest.TestCase):
             self.assertEqual(c.poll(str(log), log.stat().st_size)["parked"], 0)   # the engine started again
             self.assertEqual(c.poll(None, None)["parked"], 0)
 
+    def test_nemochonk_growth_refreshes_occupancy_without_another_park(self):
+        from serve.server import ConvCacheLog
+        import tempfile
+        # nc_engine.cu can evict a different conversation as an existing one grows.
+        park = "[nc] conversation cache: parked 8192 tokens (8192 new rows, 8.0 ms) parked=2 bytes=402653184 evictions=0\n"
+        grown = "[nc] conversation cache: grown 16384 tokens (8192 new rows, 5.0 ms) parked=1 bytes=268435456 evictions=1\n"
+        with tempfile.TemporaryDirectory() as d:
+            log = Path(d) / "engine.log"
+            log.write_text(park, encoding="utf-8")
+            cache = ConvCacheLog()
+            first = cache.poll(str(log), 0)
+            with log.open("a", encoding="utf-8") as f:
+                f.write(grown)
+            state = cache.poll(str(log), 0)
+            self.assertEqual((state["parked"], state["bytes"], state["evictions"]), (1, 268435456, 1))
+            self.assertEqual((state["parks"], state["restores"], state["refused_total"]), (1, 0, 0))
+            for key in ("last_event", "last_tokens", "last_at"):
+                self.assertEqual(state[key], first[key])
+            self.assertEqual(cache.poll(str(log), 0), state)
+
     SKIPS = [
         "strata serve: conversation cache: skip parking (12 tokens, below the 512 minimum ...)\n",
         "strata serve: conversation cache: skip parking (snapshot 9000 MiB exceeds available budget)\n",
