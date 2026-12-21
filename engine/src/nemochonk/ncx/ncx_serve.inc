@@ -666,16 +666,24 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         int o = reused;
         bool stopped = false;
         double last_pp = t0;
-        const int ppc = has_new_img_tokens ? tmax : e.pp_begin(n - o, tmax);  // sp-pp-pool: big prefill chunk on the row scratch borrowed from the cold hot slots (restored by the first decode step)
+        const bool serve_super_ok = !has_new_img_tokens && !mtp_live && !e.prof;
+        const int ppc = has_new_img_tokens ? tmax : e.pp_begin(n - o, tmax, serve_super_ok);  // sp-pp-pool: big prefill chunk on the row scratch borrowed from the cold hot slots (restored by the first decode step)
         while (o < n) {
-            int T = std::min(ppc, n - o);
-            const int to4k = 4096 - (o % 4096);
-            if (to4k < T) T = to4k;
-            if (ppc > tmax && T <= 8 && o + T < n) T = std::min(n - o, 9);  // never a decode-sized chunk in the middle of a borrowed prefill (it would end the borrow)
-            e.forward(ids.data() + o, T);
-            if (mtp_live) mtp_prefill_chunk(e, ids.data(), o, T, n, have_prev);
-            o += T;
-            if (o == n) e.logits(T - 1, 1);
+            if (e.pp_on && e.pp_lm_on && serve_super_ok && e.peer) {
+                const int step_cap = std::max(e.pp_T, e.pp_super_T);
+                const int step = std::min(step_cap, n - o);
+                e.prefill_super(ids.data() + o, step, o + step == n);
+                o += step;
+            } else {
+                int T = std::min(ppc, n - o);
+                const int to4k = 4096 - (o % 4096);
+                if (to4k < T) T = to4k;
+                if (ppc > tmax && T <= 8 && o + T < n) T = std::min(n - o, 9);  // never a decode-sized chunk in the middle of a borrowed prefill (it would end the borrow)
+                e.forward(ids.data() + o, T);
+                if (mtp_live) mtp_prefill_chunk(e, ids.data(), o, T, n, have_prev);
+                o += T;
+                if (o == n) e.logits(T - 1, 1);
+            }
             if (o < n && o % 4096 == 0) { std::vector<int> save(live); live.resize((size_t)o); add_ckpt(); live = std::move(save); }
             const double nw = now_s();
             if (nw - last_pp > 0.25 || o == n) {
