@@ -32,7 +32,7 @@
 namespace strata::hy4_flash::cpu::own_rows {
 
 /// GGUF type ids of the weight formats the Hy4 experts use.
-inline constexpr int kTypeQ8_0 = 8, kTypeQ4_K = 12, kTypeQ6_K = 14;
+inline constexpr int kTypeQ8_0 = 8, kTypeQ4_K = 12, kTypeQ6_K = 14, kTypeIQ3_S = 21, kTypeIQ2_S = 22;
 /// Tokens (activation rows) one kernel call shares a weight row between; more are handled in chunks of this many.
 inline constexpr int kMaxTokens = 8;
 
@@ -56,8 +56,14 @@ struct Kernels {
     Tier tier;
     const char* name;
     QuantFn quant;
-    DotRowsFn q4k, q6k, q8_0;
-    DotRowsFn for_type(int type) const { return type == kTypeQ4_K ? q4k : type == kTypeQ6_K ? q6k : q8_0; }
+    DotRowsFn q4k, q6k, q8_0, iq2s, iq3s;
+    DotRowsFn for_type(int type) const {
+        if (type == kTypeQ4_K) return q4k;
+        if (type == kTypeQ6_K) return q6k;
+        if (type == kTypeIQ2_S) return iq2s;
+        if (type == kTypeIQ3_S) return iq3s;
+        return q8_0;
+    }
 };
 
 /// Whether this CPU (and OS) can run the tier and this build contains it.

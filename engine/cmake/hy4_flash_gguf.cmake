@@ -13,7 +13,7 @@ add_library(strata_hy4_flash_cpu STATIC
     src/hy4flash_gguf/cpu/native_expert.cpp src/hy4flash_gguf/cpu/own_rows.cpp src/hy4flash_gguf/cpu/pool.cpp)
 # Strata's own CPU row kernels (cpu/own_rows.hpp): no ggml. The float sequence of every tier is the same fixed one (32 lane partials, explicit fused multiply-adds, the GPU decode kernels butterfly) with
 # no fused multiply-add, so contraction is off for every file of the row kernels (and the glue that does the SwiGLU).
-target_include_directories(strata_hy4_flash_cpu PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf)
+target_include_directories(strata_hy4_flash_cpu PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf ${CMAKE_CURRENT_SOURCE_DIR}/include)
 if(NOT MSVC)
   set_source_files_properties(src/hy4flash_gguf/cpu/own_rows.cpp src/hy4flash_gguf/cpu/native_expert.cpp
                               PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
@@ -36,7 +36,7 @@ add_library(strata_hy4_flash STATIC src/hy4flash_gguf/cpu_experts.cpp src/hy4fla
                                   src/hy4flash_gguf/engram.cpp src/hy4flash_gguf/attention.cu
                                   src/hy4flash_gguf/engram_layer.cu src/hy4flash_gguf/mat.cu src/hy4flash_gguf/head.cu
                                   src/hy4flash_gguf/engram_io.cpp
-                                  src/hy4flash_gguf/forward.cu src/hy4flash_gguf/kv_cache.cu
+                                  src/hy4flash_gguf/forward.cu src/hy4flash_gguf/peer_tier.cu src/hy4flash_gguf/kv_cache.cu
                                   src/hy4flash_gguf/prefill_moe.cu src/hy4flash_gguf/indexer.cu
                                   src/hy4flash_gguf/sampler.cpp src/hy4flash_gguf/conversation_cache.cpp src/hy4flash_gguf/serve.cpp src/hy4flash_gguf/mtp.cu
                                   src/hy4flash_gguf/dfly.cu src/hy4flash_gguf/dfly_loop.cpp src/hy4flash_gguf/dfly_policy.cpp)

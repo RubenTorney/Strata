@@ -6,6 +6,11 @@
 #include "strata/hy4flash_gguf/cpu/own_rows.hpp"
 
 #include "own/act_format.hpp"
+#include <cstring>
+
+#define GGML_COMMON_DECL_CPP
+#define GGML_COMMON_IMPL_CPP
+#include "strata/quant/strata-quant-common.h" 
 
 #include <immintrin.h>
 
@@ -296,6 +301,229 @@ void q8_0_rows(const std::uint8_t* w, std::size_t rb, std::int64_t k, const void
                 out[t0 + t][r] = butterfly_x4(_mm256_loadu_ps(lane), _mm256_loadu_ps(lane + 8), _mm256_loadu_ps(lane + 16),
                                               _mm256_loadu_ps(lane + 24));
             }
+        }
+    }
+}
+
+// Expand 32 sign bits (bit k = 1 -> byte k = -1, bit k = 0 -> byte k = +1) into an AVX2 int8 vector.
+inline __m256i expand_signs32(std::uint32_t sg32) {
+    const __m256i rep = _mm256_setr_epi8(
+        0, 0, 0, 0, 0, 0, 0, 0,  1, 1, 1, 1, 1, 1, 1, 1,
+        2, 2, 2, 2, 2, 2, 2, 2,  3, 3, 3, 3, 3, 3, 3, 3);
+    const __m256i bits = _mm256_setr_epi8(
+        1, 2, 4, 8, 16, 32, 64, static_cast<char>(128),
+        1, 2, 4, 8, 16, 32, 64, static_cast<char>(128),
+        1, 2, 4, 8, 16, 32, 64, static_cast<char>(128),
+        1, 2, 4, 8, 16, 32, 64, static_cast<char>(128));
+    const __m256i s = _mm256_shuffle_epi8(_mm256_set1_epi32(static_cast<int>(sg32)), rep);
+    const __m256i m = _mm256_cmpeq_epi8(_mm256_and_si256(s, bits), bits);
+    return _mm256_or_si256(m, _mm256_set1_epi8(1));
+}
+
+// ---- IQ2_S (AVX2 / AVX-512 VNNI): exact 32-lane contract matching GPU decode_mv.cu row_iq2_s -------------------------
+inline __m256i iq2s_load_grid(const std::uint8_t* qsp, unsigned qh) {
+    const std::uint64_t g0 = iq2s_grid[qsp[0] | ((qh << 8) & 0x300u)];
+    const std::uint64_t g1 = iq2s_grid[qsp[1] | ((qh << 6) & 0x300u)];
+    const std::uint64_t g2 = iq2s_grid[qsp[2] | ((qh << 4) & 0x300u)];
+    const std::uint64_t g3 = iq2s_grid[qsp[3] | ((qh << 2) & 0x300u)];
+    return _mm256_setr_epi64x(static_cast<long long>(g0), static_cast<long long>(g1),
+                              static_cast<long long>(g2), static_cast<long long>(g3));
+}
+
+void iq2s_rows(const std::uint8_t* w, std::size_t rb, std::int64_t k, const void* const* act, int nt, int r0, int r1,
+               float* const* out) {
+    const int nsb = static_cast<int>(k / 256);
+    // Fast single-token decode path: 2 output rows simultaneously sharing activation loads, zero YMM spills, prefetched.
+    if (nt == 1) {
+        const ActBlock* a0 = ab(act[0]);
+        float* dst = out[0];
+        int r = r0;
+        for (; r + 1 < r1; r += 2) {
+            __m256 acc0_0 = _mm256_setzero_ps(), acc0_1 = _mm256_setzero_ps();
+            __m256 acc0_2 = _mm256_setzero_ps(), acc0_3 = _mm256_setzero_ps();
+            __m256 acc1_0 = _mm256_setzero_ps(), acc1_1 = _mm256_setzero_ps();
+            __m256 acc1_2 = _mm256_setzero_ps(), acc1_3 = _mm256_setzero_ps();
+            const std::uint8_t* row0 = w + static_cast<std::size_t>(r) * rb;
+            const std::uint8_t* row1 = row0 + rb;
+            if (r + 3 < r1) {
+                _mm_prefetch(reinterpret_cast<const char*>(row1 + rb), _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char*>(row1 + 2 * rb), _MM_HINT_T0);
+            }
+            for (int sb = 0; sb < nsb; ++sb) {
+                const std::uint8_t* b0 = row0 + static_cast<std::size_t>(sb) * 82;
+                const std::uint8_t* b1 = row1 + static_cast<std::size_t>(sb) * 82;
+                if (sb + 1 < nsb) {
+                    _mm_prefetch(reinterpret_cast<const char*>(b0 + 82), _MM_HINT_T0);
+                    _mm_prefetch(reinterpret_cast<const char*>(b1 + 82), _MM_HINT_T0);
+                }
+                const float d0 = h2f(rd16(b0)) * 0.125f;
+                const float d1 = h2f(rd16(b1)) * 0.125f;
+                const ActBlock* a = a0 + 8 * sb;
+                auto step_pair = [&](int p, __m256& c0, __m256& c1) {
+                    const int ib0 = 2 * p, ib1 = 2 * p + 1;
+                    const __m256i aq0 = load256(a[ib0].q);
+                    const __m256i aq1 = load256(a[ib1].q);
+                    const __m256 da = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_set1_ps(a[ib0].d)), _mm_set1_ps(a[ib1].d), 1);
+
+                    std::uint32_t s00, s01, s10, s11;
+                    std::memcpy(&s00, b0 + 34 + 4 * ib0, 4);
+                    std::memcpy(&s01, b0 + 34 + 4 * ib1, 4);
+                    const __m256i p00 = dot_u8s8(iq2s_load_grid(b0 + 2 + 4 * ib0, b0[66 + ib0]), _mm256_sign_epi8(aq0, expand_signs32(s00)));
+                    const __m256i p01 = dot_u8s8(iq2s_load_grid(b0 + 2 + 4 * ib1, b0[66 + ib1]), _mm256_sign_epi8(aq1, expand_signs32(s01)));
+                    const __m256i sm0 = _mm256_permute4x64_epi64(_mm256_hadd_epi32(p00, p01), 0xD8);
+                    const unsigned sc00 = b0[74 + ib0], sc01 = b0[74 + ib1];
+                    const float x00 = d0 * static_cast<float>(2 * static_cast<int>(sc00 & 15u) + 1);
+                    const float x01 = d0 * static_cast<float>(2 * static_cast<int>(sc00 >> 4) + 1);
+                    const float y00 = d0 * static_cast<float>(2 * static_cast<int>(sc01 & 15u) + 1);
+                    const float y01 = d0 * static_cast<float>(2 * static_cast<int>(sc01 >> 4) + 1);
+                    c0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(sm0), _mm256_mul_ps(_mm256_setr_ps(x00, x00, x01, x01, y00, y00, y01, y01), da), c0);
+
+                    std::memcpy(&s10, b1 + 34 + 4 * ib0, 4);
+                    std::memcpy(&s11, b1 + 34 + 4 * ib1, 4);
+                    const __m256i p10 = dot_u8s8(iq2s_load_grid(b1 + 2 + 4 * ib0, b1[66 + ib0]), _mm256_sign_epi8(aq0, expand_signs32(s10)));
+                    const __m256i p11 = dot_u8s8(iq2s_load_grid(b1 + 2 + 4 * ib1, b1[66 + ib1]), _mm256_sign_epi8(aq1, expand_signs32(s11)));
+                    const __m256i sm1 = _mm256_permute4x64_epi64(_mm256_hadd_epi32(p10, p11), 0xD8);
+                    const unsigned sc10 = b1[74 + ib0], sc11 = b1[74 + ib1];
+                    const float x10 = d1 * static_cast<float>(2 * static_cast<int>(sc10 & 15u) + 1);
+                    const float x11 = d1 * static_cast<float>(2 * static_cast<int>(sc10 >> 4) + 1);
+                    const float y10 = d1 * static_cast<float>(2 * static_cast<int>(sc11 & 15u) + 1);
+                    const float y11 = d1 * static_cast<float>(2 * static_cast<int>(sc11 >> 4) + 1);
+                    c1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(sm1), _mm256_mul_ps(_mm256_setr_ps(x10, x10, x11, x11, y10, y10, y11, y11), da), c1);
+                };
+                step_pair(0, acc0_0, acc1_0);
+                step_pair(1, acc0_1, acc1_1);
+                step_pair(2, acc0_2, acc1_2);
+                step_pair(3, acc0_3, acc1_3);
+            }
+            dst[r] = butterfly_x4(acc0_0, acc0_1, acc0_2, acc0_3);
+            dst[r + 1] = butterfly_x4(acc1_0, acc1_1, acc1_2, acc1_3);
+        }
+        if (r < r1) {
+            __m256 acc[4] = {_mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps()};
+            const std::uint8_t* row = w + static_cast<std::size_t>(r) * rb;
+            for (int sb = 0; sb < nsb; ++sb) {
+                const std::uint8_t* blk = row + static_cast<std::size_t>(sb) * 82;
+                const float d = h2f(rd16(blk)) * 0.125f;
+                const ActBlock* a = a0 + 8 * sb;
+                for (int p = 0; p < 4; ++p) {
+                    const int ib0 = 2 * p, ib1 = 2 * p + 1;
+                    std::uint32_t sg0, sg1;
+                    std::memcpy(&sg0, blk + 34 + 4 * ib0, 4);
+                    std::memcpy(&sg1, blk + 34 + 4 * ib1, 4);
+                    const __m256i d0 = dot_u8s8(iq2s_load_grid(blk + 2 + 4 * ib0, blk[66 + ib0]), _mm256_sign_epi8(load256(a[ib0].q), expand_signs32(sg0)));
+                    const __m256i d1 = dot_u8s8(iq2s_load_grid(blk + 2 + 4 * ib1, blk[66 + ib1]), _mm256_sign_epi8(load256(a[ib1].q), expand_signs32(sg1)));
+                    const __m256i sums = _mm256_permute4x64_epi64(_mm256_hadd_epi32(d0, d1), 0xD8);
+                    const unsigned sc0 = blk[74 + ib0], sc1 = blk[74 + ib1];
+                    const float x0 = d * static_cast<float>(2 * static_cast<int>(sc0 & 15u) + 1);
+                    const float x1 = d * static_cast<float>(2 * static_cast<int>(sc0 >> 4) + 1);
+                    const float y0 = d * static_cast<float>(2 * static_cast<int>(sc1 & 15u) + 1);
+                    const float y1 = d * static_cast<float>(2 * static_cast<int>(sc1 >> 4) + 1);
+                    const __m256 da = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_set1_ps(a[ib0].d)), _mm_set1_ps(a[ib1].d), 1);
+                    acc[p] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(sums), _mm256_mul_ps(_mm256_setr_ps(x0, x0, x1, x1, y0, y0, y1, y1), da), acc[p]);
+                }
+            }
+            dst[r] = butterfly_x4(acc[0], acc[1], acc[2], acc[3]);
+        }
+        return;
+    }
+    for (int t0 = 0; t0 < nt; t0 += kMaxTokens) {
+        const int nn = imin(kMaxTokens, nt - t0);
+        for (int r = r0; r < r1; ++r) {
+            __m256 acc[kMaxTokens][4];
+            for (int t = 0; t < nn; ++t)
+                for (int i = 0; i < 4; ++i) acc[t][i] = _mm256_setzero_ps();
+            const std::uint8_t* row = w + static_cast<std::size_t>(r) * rb;
+            for (int sb = 0; sb < nsb; ++sb) {
+                const std::uint8_t* blk = row + static_cast<std::size_t>(sb) * 82;
+                const float d = h2f(rd16(blk)) * 0.125f;
+                __m256i grid_v[8], sgn_v[8];
+                __m256 dsc_v[4];
+                for (int ib = 0; ib < 8; ++ib) {
+                    grid_v[ib] = iq2s_load_grid(blk + 2 + 4 * ib, blk[66 + ib]);
+                    std::uint32_t sg32;
+                    std::memcpy(&sg32, blk + 34 + 4 * ib, 4);
+                    sgn_v[ib] = expand_signs32(sg32);
+                }
+                for (int p = 0; p < 4; ++p) {
+                    const unsigned sc0 = blk[74 + 2 * p], sc1 = blk[74 + 2 * p + 1];
+                    const float a0 = d * static_cast<float>(2 * static_cast<int>(sc0 & 15u) + 1);
+                    const float a1 = d * static_cast<float>(2 * static_cast<int>(sc0 >> 4) + 1);
+                    const float b0 = d * static_cast<float>(2 * static_cast<int>(sc1 & 15u) + 1);
+                    const float b1 = d * static_cast<float>(2 * static_cast<int>(sc1 >> 4) + 1);
+                    dsc_v[p] = _mm256_setr_ps(a0, a0, a1, a1, b0, b0, b1, b1);
+                }
+                for (int t = 0; t < nn; ++t) {
+                    const ActBlock* a = ab(act[t0 + t]) + 8 * sb;
+                    for (int p = 0; p < 4; ++p) {
+                        const int ib0 = 2 * p, ib1 = 2 * p + 1;
+                        const __m256i d0 = dot_u8s8(grid_v[ib0], _mm256_sign_epi8(load256(a[ib0].q), sgn_v[ib0]));
+                        const __m256i d1 = dot_u8s8(grid_v[ib1], _mm256_sign_epi8(load256(a[ib1].q), sgn_v[ib1]));
+                        const __m256i sums = _mm256_permute4x64_epi64(_mm256_hadd_epi32(d0, d1), 0xD8);
+                        const __m256 da = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_set1_ps(a[ib0].d)), _mm_set1_ps(a[ib1].d), 1);
+                        acc[t][p] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(sums), _mm256_mul_ps(dsc_v[p], da), acc[t][p]);
+                    }
+                }
+            }
+            for (int t = 0; t < nn; ++t)
+                out[t0 + t][r] = butterfly_x4(acc[t][0], acc[t][1], acc[t][2], acc[t][3]);
+        }
+    }
+}
+
+// ---- IQ3_S (AVX2 / AVX-512 VNNI): exact 32-lane contract matching GPU decode_mv.cu row_iq3_s -------------------------
+void iq3s_rows(const std::uint8_t* w, std::size_t rb, std::int64_t k, const void* const* act, int nt, int r0, int r1,
+               float* const* out) {
+    const int nsb = static_cast<int>(k / 256);
+    for (int t0 = 0; t0 < nt; t0 += kMaxTokens) {
+        const int nn = imin(kMaxTokens, nt - t0);
+        for (int r = r0; r < r1; ++r) {
+            __m256 acc[kMaxTokens][4];
+            for (int t = 0; t < nn; ++t)
+                for (int i = 0; i < 4; ++i) acc[t][i] = _mm256_setzero_ps();
+            const std::uint8_t* row = w + static_cast<std::size_t>(r) * rb;
+            for (int sb = 0; sb < nsb; ++sb) {
+                const std::uint8_t* blk = row + static_cast<std::size_t>(sb) * 110;
+                const float d = h2f(rd16(blk));
+                __m256i grid_v[8], sgn_v[8];
+                __m256 dsc_v[4];
+                for (int ib = 0; ib < 8; ++ib) {
+                    const unsigned qh = blk[66 + ib];
+                    const std::uint8_t* qsp = blk + 2 + 8 * ib;
+                    const std::uint32_t g0 = iq3s_grid[qsp[0] | ((qh << 8) & 256u)];
+                    const std::uint32_t g1 = iq3s_grid[qsp[1] | ((qh << 7) & 256u)];
+                    const std::uint32_t g2 = iq3s_grid[qsp[2] | ((qh << 6) & 256u)];
+                    const std::uint32_t g3 = iq3s_grid[qsp[3] | ((qh << 5) & 256u)];
+                    const std::uint32_t g4 = iq3s_grid[qsp[4] | ((qh << 4) & 256u)];
+                    const std::uint32_t g5 = iq3s_grid[qsp[5] | ((qh << 3) & 256u)];
+                    const std::uint32_t g6 = iq3s_grid[qsp[6] | ((qh << 2) & 256u)];
+                    const std::uint32_t g7 = iq3s_grid[qsp[7] | ((qh << 1) & 256u)];
+                    grid_v[ib] = _mm256_setr_epi32(
+                        static_cast<int>(g0), static_cast<int>(g1), static_cast<int>(g2), static_cast<int>(g3),
+                        static_cast<int>(g4), static_cast<int>(g5), static_cast<int>(g6), static_cast<int>(g7));
+                    std::uint32_t sg32;
+                    std::memcpy(&sg32, blk + 74 + 4 * ib, 4);
+                    sgn_v[ib] = expand_signs32(sg32);
+                }
+                for (int p = 0; p < 4; ++p) {
+                    const unsigned sc_b = blk[106 + p];
+                    const float a = d * static_cast<float>(1 + 2 * static_cast<int>(sc_b & 15u));
+                    const float b = d * static_cast<float>(1 + 2 * static_cast<int>(sc_b >> 4));
+                    dsc_v[p] = _mm256_setr_ps(a, a, a, a, b, b, b, b);
+                }
+                for (int t = 0; t < nn; ++t) {
+                    const ActBlock* a = ab(act[t0 + t]) + 8 * sb;
+                    for (int p = 0; p < 4; ++p) {
+                        const int ib0 = 2 * p, ib1 = 2 * p + 1;
+                        const __m256i d0 = dot_u8s8(grid_v[ib0], _mm256_sign_epi8(load256(a[ib0].q), sgn_v[ib0]));
+                        const __m256i d1 = dot_u8s8(grid_v[ib1], _mm256_sign_epi8(load256(a[ib1].q), sgn_v[ib1]));
+                        const __m256i sums = _mm256_permute4x64_epi64(_mm256_hadd_epi32(d0, d1), 0xD8);
+                        const __m256 da = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_set1_ps(a[ib0].d)), _mm_set1_ps(a[ib1].d), 1);
+                        acc[t][p] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(sums), _mm256_mul_ps(dsc_v[p], da), acc[t][p]);
+                    }
+                }
+            }
+            for (int t = 0; t < nn; ++t)
+                out[t0 + t][r] = butterfly_x4(acc[t][0], acc[t][1], acc[t][2], acc[t][3]);
         }
     }
 }

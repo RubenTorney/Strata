@@ -21,6 +21,57 @@
 namespace strata::hy4_flash {
 namespace {
 
+__global__ void engram_kv_rms_norm_k(const float* __restrict__ kv, float* __restrict__ nk,
+                                     float* __restrict__ nv, int hc, int n_embd, float eps) {
+    __shared__ float warp_sum[32];
+    __shared__ float s_inv;
+    const int row = (int) blockIdx.x;
+    const int stride = hc + 1;
+    const int t = row / stride;
+    const int slot = row - t * stride;
+    const float* xr = kv + (std::size_t) row * n_embd;
+    float* orow = (slot < hc) ? (nk + ((std::size_t) t * hc + slot) * n_embd)
+                              : (nv + (std::size_t) t * n_embd);
+    float acc = 0.0f;
+    const bool cached = n_embd <= (int) blockDim.x * 8;
+    float rv[8];
+    if (cached) {
+        int k = 0;
+        for (int c = threadIdx.x; c < n_embd; c += blockDim.x) {
+            const float v = xr[c];
+            rv[k++] = v;
+            acc = __fmaf_rn(v, v, acc);
+        }
+    } else {
+        for (int c = threadIdx.x; c < n_embd; c += blockDim.x) {
+            const float v = xr[c];
+            acc = __fmaf_rn(v, v, acc);
+        }
+    }
+    acc = __fadd_rn(acc, __shfl_xor_sync(0xffffffffu, acc, 16));
+    acc = __fadd_rn(acc, __shfl_xor_sync(0xffffffffu, acc, 8));
+    acc = __fadd_rn(acc, __shfl_xor_sync(0xffffffffu, acc, 4));
+    acc = __fadd_rn(acc, __shfl_xor_sync(0xffffffffu, acc, 2));
+    acc = __fadd_rn(acc, __shfl_xor_sync(0xffffffffu, acc, 1));
+    if ((threadIdx.x & 31) == 0) warp_sum[threadIdx.x >> 5] = acc;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float total = 0.0f;
+        for (int i = 0; i < (int) (blockDim.x >> 5); ++i) total = __fadd_rn(total, warp_sum[i]);
+        const float mean = __fdiv_rn(total, (float) n_embd);
+        s_inv = __fdiv_rn(1.0f, __fsqrt_rn(__fadd_rn(mean, eps)));
+    }
+    __syncthreads();
+    const float inv = s_inv;
+    if (cached) {
+        int k = 0;
+        for (int c = threadIdx.x; c < n_embd; c += blockDim.x) orow[c] = __fmul_rn(rv[k++], inv);
+    } else {
+        for (int c = threadIdx.x; c < n_embd; c += blockDim.x) orow[c] = __fmul_rn(xr[c], inv);
+    }
+}
+
+
 using strata::kernels::launch_pdl;
 using strata::kernels::pdl_trigger;
 using strata::kernels::pdl_wait;
@@ -283,11 +334,10 @@ void engram_layer(const float* x, const float* rows, const float* valid, const E
     // value are slices of kv, which is [n_embd, hc + 1, n_tok]: a token's hc key rows ARE contiguous but
     // the next token's are a slice away, so that one is a call a token (n_tok is 1 decoding and at most 8).
     own::rms_norm_block(x, nullptr, nx, (long long) hc * n_tok, n_embd, kEngramEps, stream);
-    for (int t = 0; t < n_tok; ++t) {
-        own::rms_norm_block(kv + (std::size_t) t * (hc + 1) * n_embd, nullptr,
-                                nk + (std::size_t) t * hc * n_embd, hc, n_embd, kEngramEps, stream);
-        own::rms_norm_block(kv + ((std::size_t) t * (hc + 1) + hc) * n_embd, nullptr,
-                                nv + (std::size_t) t * n_embd, 1, n_embd, kEngramEps, stream);
+    {
+        const int rms_threads = n_embd <= 256 ? 64 : n_embd <= 2048 ? 256 : 512;
+        engram_kv_rms_norm_k<<<(unsigned) ((hc + 1) * n_tok), rms_threads, 0, static_cast<cudaStream_t>(stream)>>>(
+            kv, nk, nv, hc, n_embd, kEngramEps);
     }
     static const bool reference_sum = [] {
         const char* value = std::getenv("STRATA_HY4_FLASH_REFERENCE_ENGRAM");

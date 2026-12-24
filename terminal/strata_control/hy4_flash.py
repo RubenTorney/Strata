@@ -667,10 +667,11 @@ def environment() -> dict[str, str]:
         STRATA_CPU_Q81_VECTOR_QUANT STRATA_CPU_Q81_PAIR_GU STRATA_HY4_FLASH_PREFILL_PIPELINE
         STRATA_HY4_FLASH_PREFILL_RESIDENT_MMQ STRATA_HY4_FLASH_PREFILL_ROW_PLAN STRATA_HY4_FLASH_PREFILL_ROW_SCATTER
         STRATA_HY4_FLASH_PREFILL_QUANT_REUSE STRATA_HY4_FLASH_PREFILL_HOST_ASYNC STRATA_HY4_FLASH_PREFILL_DIRECT_DMA
-        STRATA_HY4_FLASH_CPU_Q81_ALIGNED STRATA_HY4_FLASH_PREFILL_LAYER_MAJOR"""
+        STRATA_HY4_FLASH_CPU_Q81_ALIGNED STRATA_HY4_FLASH_PREFILL_LAYER_MAJOR
+        HY4_FLASH_ASYNC_PARALLEL_PIPELINE STRATA_HY4_FLASH_HOT_CPU_COLD_FIRST"""
     off = """STRATA_HY4_FLASH_ASYNC_MAP_SYNC_ONCE STRATA_HY4_FLASH_ASYNC_SHARED_EARLY STRATA_HY4_FLASH_ASYNC_SINGLE_PHASE
-        HY4_FLASH_ASYNC_PARALLEL_PIPELINE HY4_FLASH_ASYNC_STAGE_PIPELINE
-        STRATA_HY4_FLASH_HOT_CPU_COLD_FIRST STRATA_CPU_Q81_PAIR_VNNI STRATA_HY4_FLASH_CPU_NATIVE_Q8K
+        HY4_FLASH_ASYNC_STAGE_PIPELINE
+        STRATA_CPU_Q81_PAIR_VNNI STRATA_HY4_FLASH_CPU_NATIVE_Q8K
         STRATA_HY4_FLASH_PREFILL_BORROW"""
     env = {k: "1" for k in on.split()}
     env.update({k: "0" for k in off.split()})
@@ -744,6 +745,7 @@ def config(s, src: Path) -> dict:
             "model_name": "hy4-flash", "tokenizer": str(pack / "tokenizer"),
             "args": ["--native", str(model), "--pack", str(pack), "--context", str(s.context or DEFAULT_CONTEXT),
                      "--expert-vram", str(s.expert_vram)] +
+                    (["--hy4-peer-device", "1"] if s.gpus and len(s.gpus) >= 2 else []) +
                     vision_args +
                     (["--resident-experts"] if s.resident_experts else []) +
                     (["--mtp", "--draft-tokens", str(s.draft_tokens or 3)] if mtp else []) +

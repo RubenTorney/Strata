@@ -30,6 +30,10 @@
 
 #include "own/act_format.hpp"
 
+#define GGML_COMMON_DECL_CUDA
+#define GGML_COMMON_IMPL_CUDA
+#include "strata/quant/strata-quant-common.h" 
+
 namespace strata::hy4_flash::pgemm {
 
 namespace {
@@ -40,11 +44,17 @@ constexpr int kStageBlocks = 8;   // activation blocks (32 values) per stage
 constexpr int kActWords = 10;     // words per activation block: d, s, 8 quant words
 constexpr int kAsw = 84;          // activation row stride in shared words (8 blocks x 10 + 4: conflict-free fragments)
 
-constexpr __host__ __device__ int kBlockBytes(int type) { return type == kTypeQ8_0 ? 34 : (type == kTypeQ4_K ? 144 : 210); }
+constexpr __host__ __device__ int kBlockBytes(int type) {
+    return type == kTypeQ8_0 ? 34 : (type == kTypeQ4_K ? 144 : (type == kTypeQ6_K ? 210 : (type == kTypeIQ3_S ? 110 : 82)));
+}
 constexpr __host__ __device__ int kBlockElems(int type) { return type == kTypeQ8_0 ? 32 : 256; }
 // bytes of one stage of one weight row, and the shared row stride in words
-constexpr __host__ __device__ int kStageBytes(int type) { return type == kTypeQ8_0 ? 8 * 34 : (type == kTypeQ4_K ? 144 : 210); }
-constexpr __host__ __device__ int kWsw(int type) { return type == kTypeQ8_0 ? 68 : (type == kTypeQ4_K ? 36 : 60); }
+constexpr __host__ __device__ int kStageBytes(int type) {
+    return type == kTypeQ8_0 ? 8 * 34 : kBlockBytes(type);
+}
+constexpr __host__ __device__ int kWsw(int type) {
+    return type == kTypeQ8_0 ? 68 : (type == kTypeQ4_K ? 36 : (type == kTypeQ6_K ? 60 : (type == kTypeIQ3_S ? 32 : 24)));
+}
 
 struct Params {
     const std::uint8_t* w;
@@ -74,6 +84,15 @@ __device__ __forceinline__ int dp4a_(std::uint32_t a, std::uint32_t b, int c) {
 #endif
 }
 
+__device__ __forceinline__ std::uint32_t sbyte(const std::uint32_t* wr, int off) {
+    return (wr[off >> 2] >> (8 * (off & 3))) & 0xffu;
+}
+__device__ __forceinline__ std::uint32_t sgn4_nz(std::uint32_t g, std::uint32_t sg) {
+    const std::uint32_t b = (sg & 1u) | ((sg & 2u) << 7) | ((sg & 4u) << 14) | ((sg & 8u) << 21);
+    const std::uint32_t m = b * 0xffu;
+    return (g ^ m) + b;
+}
+
 /// The 4 weight quants (as int8x4) of block `kb`, values 4*widx..4*widx+3, from the shared row `wr`.
 template <int TYPE>
 __device__ __forceinline__ std::uint32_t wword(const std::uint32_t* wr, int kb, int widx) {
@@ -83,6 +102,22 @@ __device__ __forceinline__ std::uint32_t wword(const std::uint32_t* wr, int kb, 
     } else if constexpr (TYPE == kTypeQ4_K) {
         const std::uint32_t raw = wr[4 + 8 * (kb >> 1) + widx];
         return (raw >> (4 * (kb & 1))) & 0x0f0f0f0fu;
+    } else if constexpr (TYPE == kTypeIQ2_S) {
+        const int l = widx >> 1, hi4 = widx & 1;
+        const std::uint32_t qs_b = sbyte(wr, 2 + 4 * kb + l);
+        const std::uint32_t sg_b = sbyte(wr, 34 + 4 * kb + l);
+        const std::uint32_t qh_b = sbyte(wr, 66 + kb);
+        const std::uint32_t idx = qs_b | ((qh_b << (8 - 2 * l)) & 0x300u);
+        const std::uint64_t g = __ldg(&iq2s_grid[idx]);
+        const std::uint32_t g32 = hi4 ? static_cast<std::uint32_t>(g >> 32) : static_cast<std::uint32_t>(g);
+        return sgn4_nz(g32, sg_b >> (4 * hi4));
+    } else if constexpr (TYPE == kTypeIQ3_S) {
+        const int l = widx >> 1, hi4 = widx & 1;
+        const std::uint32_t q_b = sbyte(wr, 2 + 8 * kb + widx);
+        const std::uint32_t qh_b = sbyte(wr, 66 + kb);
+        const std::uint32_t sg_b = sbyte(wr, 74 + 4 * kb + l);
+        const std::uint32_t idx = q_b | ((qh_b << (8 - widx)) & 256u);
+        return sgn4_nz(__ldg(&iq3s_grid[idx]), sg_b >> (4 * hi4));
     } else {
         const int n = kb >> 2, p = kb & 3, h = widx >> 2, t = widx & 3;
         const std::uint32_t ql = wr[16 * n + 8 * (p & 1) + 4 * h + t];
@@ -123,7 +158,10 @@ template <int TYPE, int BM, int BN>
 struct Smem {
     static constexpr int words_w = BM * kWsw(TYPE);
     static constexpr int words_a = BN * kAsw;
-    static constexpr std::size_t bytes = 4u * (words_w + words_a) + 8u * kStageBlocks * BM;
+    static constexpr std::size_t lut_bytes =
+        TYPE == kTypeIQ2_S ? (1024u * sizeof(std::uint64_t)) :
+        TYPE == kTypeIQ3_S ? (512u * sizeof(std::uint32_t)) : 0u;
+    static constexpr std::size_t bytes = 4u * (words_w + words_a) + 8u * kStageBlocks * BM + lut_bytes;
 };
 
 template <int TYPE, int BM, int BN, int WM, int WN, bool MMA>
@@ -142,6 +180,17 @@ pg_kernel(const Params p) {
     const int rows = p.bounds[z + 1] - row0;
     const int tok0 = blockIdx.y * BN;
     if (tok0 >= rows) return;
+    std::uint64_t* sLut64 = reinterpret_cast<std::uint64_t*>(sWf + kStageBlocks * BM);
+    std::uint32_t* sLut32 = reinterpret_cast<std::uint32_t*>(sWf + kStageBlocks * BM);
+    if constexpr (TYPE == kTypeIQ2_S) {
+        uint4* dst4 = reinterpret_cast<uint4*>(sLut64);
+        const uint4* src4 = reinterpret_cast<const uint4*>(iq2s_grid);
+        for (int i = threadIdx.x; i < 512; i += NT) dst4[i] = __ldg(src4 + i);
+    } else if constexpr (TYPE == kTypeIQ3_S) {
+        uint4* dst4 = reinterpret_cast<uint4*>(sLut32);
+        const uint4* src4 = reinterpret_cast<const uint4*>(iq3s_grid);
+        for (int i = threadIdx.x; i < 128; i += NT) dst4[i] = __ldg(src4 + i);
+    }
     const std::int64_t j0 = static_cast<std::int64_t>(blockIdx.x) * BM;
 
     const int tid = threadIdx.x;
@@ -161,7 +210,7 @@ pg_kernel(const Params p) {
     // before the integer products of the previous stage, so their latency hides behind them), `commit(kt)` stores them
     // unchanged. Full stages (8 blocks, every stage but the last of a Q8_0 row whose K is not a multiple of 256) use
     // compile-time row lengths.
-    constexpr int NUW = TYPE == kTypeQ8_0 ? 68 : (TYPE == kTypeQ4_K ? 36 : 53);   // words of a full row-stage (Q6_K: 52.5)
+    constexpr int NUW = TYPE == kTypeQ8_0 ? 68 : (TYPE == kTypeQ4_K ? 36 : (TYPE == kTypeQ6_K ? 53 : (TYPE == kTypeIQ3_S ? 28 : 21)));
     constexpr int ITW = (BM * NUW + NT - 1) / NT;
     constexpr int ITA = (BN * kStageBlocks * kActWords + NT - 1) / NT;
     std::uint32_t pw[ITW], pa[ITA];
@@ -169,7 +218,7 @@ pg_kernel(const Params p) {
         constexpr bool FULL = decltype(full)::value;
         const int nu = FULL ? NUW : (nb_ * 17 + 1) >> 1;     // only Q8_0 has a short stage
         const int nh = FULL ? 2 * NUW : nb_ * 17;
-        const int nhr = TYPE == kTypeQ6_K ? 105 : (TYPE == kTypeQ4_K ? 72 : nh);   // halfwords in a row-stage
+        const int nhr = TYPE == kTypeQ6_K ? 105 : (TYPE == kTypeQ4_K ? 72 : (TYPE == kTypeIQ3_S ? 55 : (TYPE == kTypeIQ2_S ? 41 : nh)));
 #pragma unroll
         for (int i = 0; i < ITW; ++i) {
             const int u = tid + i * NT;
@@ -258,6 +307,16 @@ pg_kernel(const Params p) {
                     m = static_cast<int>((sb(kb + 4) >> 4) | ((sb(kb) >> 6) << 4));
                 }
                 f = make_float2(d * static_cast<float>(sc), dmin * static_cast<float>(m));
+            } else if constexpr (TYPE == kTypeIQ2_S) {
+                const float d = __fmul_rn(__half2float(__ushort_as_half(static_cast<unsigned short>(wr[0] & 0xffffu))), 0.125f);
+                const std::uint32_t sc = sbyte(wr, 74 + kb);
+                f = make_float2(__fmul_rn(d, static_cast<float>(2 * static_cast<int>(sc & 15u) + 1)),
+                                __fmul_rn(d, static_cast<float>(2 * static_cast<int>(sc >> 4) + 1)));
+            } else if constexpr (TYPE == kTypeIQ3_S) {
+                const float d = __half2float(__ushort_as_half(static_cast<unsigned short>(wr[0] & 0xffffu)));
+                const std::uint32_t sc_b = sbyte(wr, 106 + (kb >> 1));
+                const int sc = 1 + 2 * static_cast<int>((sc_b >> (4 * (kb & 1))) & 15u);
+                f = make_float2(__fmul_rn(d, static_cast<float>(sc)), 0.f);
             } else {
                 const float d = __half2float(__ushort_as_half(static_cast<unsigned short>(wr[52] & 0xffffu)));
                 const int s0 = static_cast<std::int8_t>((wr[48 + ((2 * kb) >> 2)] >> (8 * ((2 * kb) & 3))) & 0xffu);
@@ -287,10 +346,48 @@ pg_kernel(const Params p) {
                     const int r = wm * WM + im * 16 + g;
                     const std::uint32_t* wr0 = sW + r * WSW;
                     const std::uint32_t* wr1 = sW + (r + 8) * WSW;
-                    a[im][0] = wword<TYPE>(wr0, kb, t);
-                    a[im][1] = wword<TYPE>(wr1, kb, t);
-                    a[im][2] = wword<TYPE>(wr0, kb, 4 + t);
-                    a[im][3] = wword<TYPE>(wr1, kb, 4 + t);
+                    if constexpr (TYPE == kTypeIQ2_S) {
+                        // Warp-shuffle half-LUT with coalesced 64-bit SMEM LUT (sLut64): 34.83 TFLOPS on sm_86.
+                        const int odd = t & 1;
+                        const int l = (odd << 1) | (t >> 1);
+                        const int qh_sh = 8 - 2 * l;
+                        const auto load_pair = [&](const std::uint32_t* wr, std::uint32_t& out0, std::uint32_t& out2) {
+                            const auto* wb = reinterpret_cast<const std::uint8_t*>(wr);
+                            const std::uint32_t qs_b = wb[2 + 4 * kb + l];
+                            const std::uint32_t sg_b = wb[34 + 4 * kb + l];
+                            const std::uint32_t qh_b = wb[66 + kb];
+                            const std::uint32_t idx = qs_b | ((qh_b << qh_sh) & 0x300u);
+                            const std::uint64_t g64 = sLut64[idx];
+                            const std::uint32_t lo = sgn4_nz(static_cast<std::uint32_t>(g64), sg_b);
+                            const std::uint32_t hi = sgn4_nz(static_cast<std::uint32_t>(g64 >> 32), sg_b >> 4);
+                            const std::uint32_t peer = __shfl_xor_sync(0xffffffffu, odd ? lo : hi, 1);
+                            out0 = odd ? peer : lo;
+                            out2 = odd ? hi : peer;
+                        };
+                        load_pair(wr0, a[im][0], a[im][2]);
+                        load_pair(wr1, a[im][1], a[im][3]);
+                    } else if constexpr (TYPE == kTypeIQ3_S) {
+                        const int l0 = t >> 1, l1 = 2 + (t >> 1);
+                        const int sh0 = (t & 1) ? (7 - 2 * l0) : (8 - 2 * l0);
+                        const int sh1 = (t & 1) ? (7 - 2 * l1) : (8 - 2 * l1);
+                        const auto load_iq3_pair = [&](const std::uint32_t* wr, std::uint32_t& out0, std::uint32_t& out2) {
+                            const auto* wb = reinterpret_cast<const std::uint8_t*>(wr);
+                            const std::uint32_t qh = wb[66 + kb];
+                            const std::uint32_t qs0 = wb[2 + 8 * kb + t];
+                            const std::uint32_t qs1 = wb[2 + 8 * kb + 4 + t];
+                            const std::uint32_t sg0 = wb[74 + 4 * kb + l0];
+                            const std::uint32_t sg1 = wb[74 + 4 * kb + l1];
+                            out0 = sgn4_nz(sLut32[qs0 | ((qh << sh0) & 256u)], (t & 1) ? (sg0 >> 4) : sg0);
+                            out2 = sgn4_nz(sLut32[qs1 | ((qh << sh1) & 256u)], (t & 1) ? (sg1 >> 4) : sg1);
+                        };
+                        load_iq3_pair(wr0, a[im][0], a[im][2]);
+                        load_iq3_pair(wr1, a[im][1], a[im][3]);
+                    } else {
+                        a[im][0] = wword<TYPE>(wr0, kb, t);
+                        a[im][1] = wword<TYPE>(wr1, kb, t);
+                        a[im][2] = wword<TYPE>(wr0, kb, 4 + t);
+                        a[im][3] = wword<TYPE>(wr1, kb, 4 + t);
+                    }
                     wf[im][0] = sWf[kb * BM + r];
                     wf[im][1] = sWf[kb * BM + r + 8];
                 }
@@ -306,7 +403,7 @@ pg_kernel(const Params p) {
 #pragma unroll
                     for (int im = 0; im < MI; ++im) {
                         float* f = &F[(im * NI + in) * 4];
-                        if constexpr (TYPE == kTypeQ6_K) {
+                        if constexpr (TYPE == kTypeQ6_K || TYPE == kTypeIQ2_S) {
                             int c[4];
                             mma_k16(c, a[im][0], a[im][1], b0);
                             elem6(f[0], c[0], wf[im][0].x, af.x);
@@ -355,7 +452,7 @@ pg_kernel(const Params p) {
 #pragma unroll
                     for (int jj = 0; jj < TJ; ++jj) {
                         float& f = F[i * TJ + jj];
-                        if constexpr (TYPE == kTypeQ6_K) {
+                        if constexpr (TYPE == kTypeQ6_K || TYPE == kTypeIQ2_S) {
                             int s0 = 0, s1 = 0;
 #pragma unroll
                             for (int w8 = 0; w8 < 4; ++w8) s0 = dp4a_(wv[w8], ta[jj][w8], s0);
@@ -529,23 +626,29 @@ int cur_cc() {
     return device_cc(dev);
 }
 
-bool type_ok(int t) { return t == kTypeQ8_0 || t == kTypeQ4_K || t == kTypeQ6_K; }
+bool type_ok(int t) {
+    return t == kTypeQ8_0 || t == kTypeQ4_K || t == kTypeQ6_K || t == kTypeIQ3_S || t == kTypeIQ2_S;
+}
 
 template <int TYPE, int BM, int BN, int WM, int WN, bool MMA>
 bool launch_cfg(const Params& p, int n, std::int64_t w_rows, std::int64_t max_rows, cudaStream_t st) {
     constexpr std::size_t bytes = Smem<TYPE, BM, BN>::bytes;
     constexpr int NT = (BM / WM) * (BN / WN) * 32;
-    if (bytes > 48 * 1024) {
+    if (bytes > 24 * 1024) {
         static std::atomic<unsigned> done{0};
         int dev = 0;
         cudaGetDevice(&dev);
         const unsigned bit = 1u << (dev & 31);
         if (!(done.load() & bit)) {
-            if (cudaFuncSetAttribute(pg_kernel<TYPE, BM, BN, WM, WN, MMA>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                     static_cast<int>(bytes)) != cudaSuccess) {
-                cudaGetLastError();
-                return false;
+            if (bytes > 48 * 1024) {
+                if (cudaFuncSetAttribute(pg_kernel<TYPE, BM, BN, WM, WN, MMA>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                         static_cast<int>(bytes)) != cudaSuccess) {
+                    cudaGetLastError();
+                    return false;
+                }
             }
+            cudaFuncSetAttribute(pg_kernel<TYPE, BM, BN, WM, WN, MMA>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            cudaGetLastError();
             done.fetch_or(bit);
         }
     }
@@ -561,7 +664,12 @@ template <int TYPE, bool MMA>
 bool launch_type(const Params& p, int cfg, int n, std::int64_t w_rows, std::int64_t max_rows, cudaStream_t st) {
     switch (cfg) {
         case 0: return launch_cfg<TYPE, 64, 32, 16, 32, MMA>(p, n, w_rows, max_rows, st);
-        case 1: return launch_cfg<TYPE, 64, 64, 32, 32, MMA>(p, n, w_rows, max_rows, st);
+        case 1:
+            if constexpr (TYPE == kTypeIQ2_S && MMA) {
+                if (n >= 8 && w_rows >= 128 && (w_rows & 127) == 0)
+                    return launch_cfg<TYPE, 128, 64, 64, 32, MMA>(p, n, w_rows, max_rows, st);
+            }
+            return launch_cfg<TYPE, 64, 64, 32, 32, MMA>(p, n, w_rows, max_rows, st);
         default: return launch_cfg<TYPE, 128, 128, 64, 32, MMA>(p, n, w_rows, max_rows, st);
     }
 }
@@ -571,6 +679,8 @@ bool launch_dispatch(int type, const Params& p, int cfg, int n, std::int64_t w_r
     switch (type) {
         case kTypeQ8_0: return launch_type<kTypeQ8_0, MMA>(p, cfg, n, w_rows, max_rows, st);
         case kTypeQ4_K: return launch_type<kTypeQ4_K, MMA>(p, cfg, n, w_rows, max_rows, st);
+        case kTypeIQ3_S: return launch_type<kTypeIQ3_S, MMA>(p, cfg, n, w_rows, max_rows, st);
+        case kTypeIQ2_S: return launch_type<kTypeIQ2_S, MMA>(p, cfg, n, w_rows, max_rows, st);
         default: return launch_type<kTypeQ6_K, MMA>(p, cfg, n, w_rows, max_rows, st);
     }
 }

@@ -37,6 +37,8 @@ constexpr int kTypeF16 = 1;
 constexpr int kTypeQ8_0 = 8;
 constexpr int kTypeQ4_K = 12;
 constexpr int kTypeQ6_K = 14;
+constexpr int kTypeIQ3_S = 21;
+constexpr int kTypeIQ2_S = 22;
 constexpr int kTypeBF16 = 30;
 
 /// Bytes of one decode-image column of `n_in` values (n_in a multiple of 32): see the layout above.
@@ -62,6 +64,8 @@ void mmvq_set_rows_per_warp(int r);
 
 /// Q4_K, Q6_K, Q8_0.
 bool mmvq_supported(int type) noexcept;
+/// Configure per-device SMEM carveout attributes for decode MV kernels (call before CUDA graph capture).
+void prepare_decode_mv_device();
 /// Bytes of an [n_out, n_in] weight matrix of `type` (quantised types and F32 / F16 / BF16). Throws on other types.
 std::size_t mmvq_weight_bytes(int type, int n_in, int n_out);
 /// Multi-column exactness is unconditional here (kept for the call sites that print it).

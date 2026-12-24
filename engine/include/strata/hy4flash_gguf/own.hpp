@@ -45,6 +45,9 @@ void rms_norm_block(const float* x, const float* w, float* out, std::int64_t row
 /// In place, weighted: `rms_norm_block(x, w, x, ...)`. (Kept as the name the call sites already use.)
 void rms_norm_weighted_wide(float* x, const float* w, std::int64_t rows, std::int64_t cols, float eps, void* stream);
 
+/// Fused RMS norm + rule-E Q8_1 activation quantisation in one launch (`out_f32` may equal `x` or be nullptr).
+void rms_norm_quant_block(const float* x, const float* w, float* out_f32, void* out_q8, std::int64_t rows, std::int64_t cols, float eps, void* stream);
+
 /// The Hy4 router: sigmoid gating with a selection bias.  Defined by the model, not by any implementation:
 ///   p_e = 1 / (1 + exp(-logit_e));   rank experts by p_e + bias_e (bias == nullptr: 0), larger first, an exact tie in
 ///   float32 going to the LOWER expert index;   the k best, best first, are ids[t*k + r];

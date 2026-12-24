@@ -18,6 +18,8 @@ namespace strata::hy4_flash::pgemm {
 constexpr int kTypeQ8_0 = 8;
 constexpr int kTypeQ4_K = 12;
 constexpr int kTypeQ6_K = 14;
+constexpr int kTypeIQ3_S = 21;
+constexpr int kTypeIQ2_S = 22;
 
 /// This build has the prompt-GEMM path.
 bool built();

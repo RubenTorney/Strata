@@ -8,6 +8,8 @@
 /// Gated MLA uses 192 unrotated and 64 rotary channels per query head.
 namespace strata::hy4_flash {
 
+class PeerExpertTier;
+
 /// Apply unscaled GGML normal RoPE to adjacent pairs. Channels beyond n_rot pass through.
 /// x is [head_dim, n_head, n_tok] and out may alias x. src_head_dim and src_off select a strided input slice.
 void rope_norm(const float* x, float* out, int head_dim, int n_rot, int n_head, int n_tok,
@@ -163,7 +165,14 @@ struct ExpertAsyncGroup {
     unsigned long long* split_stats = nullptr;
 };
 
+struct PeerLayerHandle;
+
 struct LatentMoeWeights {
+    const PeerLayerHandle* peer_gpu = nullptr;
+    const float* hc_residual = nullptr;
+    const float* hc_post = nullptr;
+    float* hc_out = nullptr;
+    int hc_streams = 0;
     const struct WindowExperts* window = nullptr;
     /// CPU execution context for host-resident MTP experts.
     const struct DraftExperts* draft_cpu = nullptr;
@@ -255,6 +264,7 @@ void output_head(const float* x, const void* hc_fn, int hc_fn_type, const float*
                  int logits_rows = -1,
                  /// Optional: copy the LAST `export_rows` rows of the hidden (after `output_norm`, before the LM
                  /// head's quantisation) to this device pointer, `[export_rows, n_embd]`. nullptr: nothing.
-                 float* export_hidden = nullptr, int export_rows = 0);
+                 float* export_hidden = nullptr, int export_rows = 0,
+                 const PeerExpertTier* peer_lm = nullptr, bool peer_lm_decode = false);
 
 }  // namespace strata::hy4_flash

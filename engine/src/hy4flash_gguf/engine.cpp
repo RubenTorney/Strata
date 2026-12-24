@@ -572,6 +572,11 @@ int run(int argc, char** argv) {
 
 namespace {
 int run_impl(int argc, char** argv) {
+#if !defined(_WIN32)
+    // Avoid CUDA 13.2 lazy module-load deadlock when async_loop issues H2D DMA on copy while
+    // stream executes a first-layer doorbell wait (expert_wait_miss_k) before later kernels load.
+    setenv("CUDA_MODULE_LOADING", "EAGER", 0);
+#endif
     const char* path = model_path(argc, argv);
     if (path == nullptr) {
         std::fprintf(stderr, "hy4_flash: no --model / --native; this path is only reached with one\n");
@@ -626,7 +631,9 @@ int run_impl(int argc, char** argv) {
             }
             device_options_reset.armed = true;
             own::set_peer_device(peer);
-            own::set_peer_portable(true);
+            // PeerExpertTier allocates its own cudaHostAllocPortable buffers explicitly;
+            // keeping GPU 0 private async buffers non-portable avoids CUDA copy-engine serialization.
+            own::set_peer_portable(false);
         }
     }
 

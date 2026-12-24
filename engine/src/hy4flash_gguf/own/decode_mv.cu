@@ -28,6 +28,10 @@
 
 #include "own/act_quant.cuh"
 
+#define GGML_COMMON_DECL_CUDA
+#define GGML_COMMON_IMPL_CUDA
+#include "strata/quant/strata-quant-common.h" 
+
 namespace strata::hy4_flash::own {
 namespace {
 
@@ -52,7 +56,14 @@ __device__ __forceinline__ int dp4a_s8(int a, int b, int c) {
 #endif
 }
 
+__device__ __forceinline__ unsigned ld_u8(const char* p) { return __ldg(reinterpret_cast<const unsigned char*>(p)); }
 __device__ __forceinline__ unsigned ld_u16(const char* p) { return __ldg(reinterpret_cast<const unsigned short*>(p)); }
+/// Apply 4 sign bits to 4 strictly positive bytes in [1..127], returning signed int8x4 (zero inter-byte carry).
+__device__ __forceinline__ int sgn4_nz(unsigned g, unsigned sg) {
+    const unsigned b = (sg & 1u) | ((sg & 2u) << 7) | ((sg & 4u) << 14) | ((sg & 8u) << 21);
+    const unsigned m = b * 0xffu;
+    return static_cast<int>((g ^ m) + b);
+}
 __device__ __forceinline__ unsigned ld_u32(const char* p) { return __ldg(reinterpret_cast<const unsigned*>(p)); }
 /// A 4-byte value at a 2-byte aligned address.
 __device__ __forceinline__ unsigned ld_u32_h(const char* p) { return ld_u16(p) | (ld_u16(p + 2) << 16); }
@@ -77,6 +88,14 @@ struct WType<kTypeQ4_K> {
 template <>
 struct WType<kTypeQ6_K> {
     static constexpr int kBlockElems = 256, kBlockBytes = 210;
+};
+template <>
+struct WType<kTypeIQ3_S> {
+    static constexpr int kBlockElems = 256, kBlockBytes = 110;
+};
+template <>
+struct WType<kTypeIQ2_S> {
+    static constexpr int kBlockElems = 256, kBlockBytes = 82;
 };
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -291,12 +310,109 @@ __device__ __forceinline__ void row_q6_k(const char* const (&wr)[S], int nsb, co
     }
 }
 
+// IQ2_S: 256 values, 82 bytes/block. One warp iteration covers one superblock; lane = 4 * ib + l
+// (ib = 0..7 32-value sub-block, l = 0..3 8-value group). Scale is 2*(sc_nibble) + 1 per 16-value half.
+template <int NC, int S>
+__device__ __forceinline__ void row_iq2_s(const char* const (&wr)[S], int nsb, const char* xb, size_t cs, int K, int nc,
+                                          int lane, float (&acc)[S][NC]) {
+    const int ib = lane >> 2;
+    const int l = lane & 3;
+    const int half_shift = 4 * (l >> 1);
+    const int qh_shift = 8 - 2 * l;
+#pragma unroll 1
+    for (int sb = 0; sb < nsb; ++sb) {
+        const size_t blk = 8 * (size_t) sb + ib;
+        float da_c[NC];
+        int2 aq_c[NC];
+#pragma unroll
+        for (int j = 0; j < NC; ++j) {
+            if (j < nc) {
+                const char* xc = xb + j * cs;
+                da_c[j] = ld_f32(xc + K + 4 * blk);
+                aq_c[j] = __ldg(reinterpret_cast<const int2*>(xc + 32 * blk + 8 * l));
+            }
+        }
+#pragma unroll
+        for (int s = 0; s < S; ++s) {
+            const char* p = wr[s] + 82 * sb;
+            const float d = __fmul_rn(h2f(ld_u16(p)), 0.125f);
+            const unsigned qs_b = ld_u8(p + 2 + lane);
+            const unsigned sg_b = ld_u8(p + 34 + lane);
+            const unsigned qh_b = ld_u8(p + 66 + ib);
+            const unsigned sc_b = ld_u8(p + 74 + ib);
+            const unsigned idx = qs_b | ((qh_b << qh_shift) & 0x300u);
+            const std::uint64_t g = __ldg(&iq2s_grid[idx]);
+            const int w0 = sgn4_nz(static_cast<unsigned>(g), sg_b);
+            const int w1 = sgn4_nz(static_cast<unsigned>(g >> 32), sg_b >> 4);
+            const int sc = 2 * static_cast<int>((sc_b >> half_shift) & 15u) + 1;
+            const float dsc = __fmul_rn(d, static_cast<float>(sc));
+#pragma unroll
+            for (int j = 0; j < NC; ++j) {
+                if (j < nc) {
+                    const int isum = dp4a_s8(w1, aq_c[j].y, dp4a_s8(w0, aq_c[j].x, 0));
+                    acc[s][j] = __fmaf_rn(static_cast<float>(isum), __fmul_rn(dsc, da_c[j]), acc[s][j]);
+                }
+            }
+        }
+    }
+}
+
+// IQ3_S: 256 values, 110 bytes/block. One warp iteration covers one superblock; lane = 4 * ib + l.
+// Uses block-shared 2KB LUT (s_iq3s) for bank-fast zero-L1-contention lookup.
+template <int NC, int S>
+__device__ __forceinline__ void row_iq3_s(const char* const (&wr)[S], int nsb, const char* xb, size_t cs, int K, int nc,
+                                          int lane, const std::uint32_t* s_iq3s, float (&acc)[S][NC]) {
+    const int ib = lane >> 2;
+    const int l = lane & 3;
+    const int sc_shift = 4 * (ib & 1);
+    const int qh_sh0 = 8 - 2 * l;
+    const int qh_sh1 = 7 - 2 * l;
+#pragma unroll 1
+    for (int sb = 0; sb < nsb; ++sb) {
+        const size_t blk = 8 * (size_t) sb + ib;
+        float da_c[NC];
+        int2 aq_c[NC];
+#pragma unroll
+        for (int j = 0; j < NC; ++j) {
+            if (j < nc) {
+                const char* xc = xb + j * cs;
+                da_c[j] = ld_f32(xc + K + 4 * blk);
+                aq_c[j] = __ldg(reinterpret_cast<const int2*>(xc + 32 * blk + 8 * l));
+            }
+        }
+#pragma unroll
+        for (int s = 0; s < S; ++s) {
+            const char* p = wr[s] + 110 * sb;
+            const float d = h2f(ld_u16(p));
+            const unsigned q01 = ld_u16(p + 2 + 2 * lane);
+            const unsigned sg_b = ld_u8(p + 74 + lane);
+            const unsigned qh_b = ld_u8(p + 66 + ib);
+            const unsigned sc_b = ld_u8(p + 106 + (ib >> 1));
+            const unsigned i1 = (q01 & 255u) | ((qh_b << qh_sh0) & 256u);
+            const unsigned i2 = (q01 >> 8) | ((qh_b << qh_sh1) & 256u);
+            const int w0 = sgn4_nz(s_iq3s[i1], sg_b);
+            const int w1 = sgn4_nz(s_iq3s[i2], sg_b >> 4);
+            const int sc = 1 + 2 * static_cast<int>((sc_b >> sc_shift) & 15u);
+            const float dsc = __fmul_rn(d, static_cast<float>(sc));
+#pragma unroll
+            for (int j = 0; j < NC; ++j) {
+                if (j < nc) {
+                    const int isum = dp4a_s8(w1, aq_c[j].y, dp4a_s8(w0, aq_c[j].x, 0));
+                    acc[s][j] = __fmaf_rn(static_cast<float>(isum), __fmul_rn(dsc, da_c[j]), acc[s][j]);
+                }
+            }
+        }
+    }
+}
+
 template <int T, int NC, int S>
 __device__ __forceinline__ void row_dot(const char* const (&wr)[S], int n_in, size_t dsz, const char* xb, size_t cs, int nc,
-                                        int lane, float (&acc)[S][NC]) {
+                                        int lane, const std::uint32_t* s_iq3s, float (&acc)[S][NC]) {
     if constexpr (T == kTypeQ8_0) row_q8_0<NC, S>(wr, n_in / 32, xb, cs, n_in, nc, lane, acc);
     else if constexpr (T == kTypeQ4_K) row_q4_k<NC, S>(wr, n_in / 256, xb, cs, n_in, dsz, nc, lane, acc);
-    else row_q6_k<NC, S>(wr, n_in / 256, xb, cs, n_in, nc, lane, acc);
+    else if constexpr (T == kTypeQ6_K) row_q6_k<NC, S>(wr, n_in / 256, xb, cs, n_in, nc, lane, acc);
+    else if constexpr (T == kTypeIQ2_S) row_iq2_s<NC, S>(wr, n_in / 256, xb, cs, n_in, nc, lane, acc);
+    else row_iq3_s<NC, S>(wr, n_in / 256, xb, cs, n_in, nc, lane, s_iq3s, acc);
 }
 
 __device__ __forceinline__ float butterfly1(float v) {
@@ -327,7 +443,19 @@ struct DArgs {
 /// up to NC consecutive entries with the same matrix index, which share the weight loads.
 /// R rows a warp; PAIR adds the same rows of the second matrix.
 template <int T, int NC, bool PAIR, int MODE, int R>
-__global__ void __launch_bounds__(kBlockThreads, (PAIR && NC >= 4) ? 5 : 1) mv_kernel(const DArgs a) {
+__global__ void __launch_bounds__(
+    kBlockThreads,
+    (T == kTypeIQ2_S && NC == 1) ? 8 :
+    (T == kTypeIQ3_S && NC == 1) ? (PAIR ? 8 : 10) :
+    (PAIR && NC >= 4) ? 5 : 1)
+mv_kernel(const DArgs a) {
+    alignas(16) __shared__ std::uint32_t s_iq3s[(T == kTypeIQ3_S) ? 512 : 1];
+    if constexpr (T == kTypeIQ3_S) {
+        const uint4* src4 = reinterpret_cast<const uint4*>(iq3s_grid);
+        uint4* dst4 = reinterpret_cast<uint4*>(s_iq3s);
+        dst4[threadIdx.x] = __ldg(&src4[threadIdx.x]);
+        __syncthreads();
+    }
     constexpr int S = PAIR ? 2 * R : R;
     const int lane = threadIdx.x & 31;
     // MODE 0: the column chunks of one row block are ADJACENT blocks (the fastest grid index), so that two chunks reading the
@@ -378,7 +506,7 @@ __global__ void __launch_bounds__(kBlockThreads, (PAIR && NC >= 4) ? 5 : 1) mv_k
         for (int s = 0; s < S; ++s)
 #pragma unroll
             for (int j = 0; j < NC; ++j) acc[s][j] = 0.0f;
-        row_dot<T, NC, S>(wr, a.n_in, a.dsz, xb, cs, nc, lane, acc);
+        row_dot<T, NC, S>(wr, a.n_in, a.dsz, xb, cs, nc, lane, s_iq3s, acc);
 #pragma unroll
         for (int s = 0; s < S; ++s)
 #pragma unroll
@@ -396,6 +524,304 @@ __global__ void __launch_bounds__(kBlockThreads, (PAIR && NC >= 4) ? 5 : 1) mv_k
             }
         }
     }
+}
+
+
+// ---------------------------------------------------------------------------------------------------------------
+// Dedicated zero-bloat 1-column (NC=1, MODE=0) decode kernels for IQ2_S, IQ3_S, and small-N Q8_0.
+// Same per-lane block mapping, dp4a order, and butterfly1 reduction as row_* -> 0-ULP bit-exact.
+// ---------------------------------------------------------------------------------------------------------------
+
+template <int R, bool PAIR>
+__global__ void __launch_bounds__(128, 8) iq2s_1col_smem_k(
+    const char* __restrict__ w0, size_t ws0, const char* __restrict__ w1, size_t ws1,
+    const int32_t* __restrict__ idx, const char* __restrict__ x, size_t xs,
+    float* __restrict__ y0, float* __restrict__ y1, int K, int N, int items)
+{
+    alignas(16) __shared__ std::uint64_t s_g64[1024];
+    {
+        const uint4* src4 = reinterpret_cast<const uint4*>(iq2s_grid);
+        uint4* dst4 = reinterpret_cast<uint4*>(s_g64);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) dst4[threadIdx.x + i * 128] = __ldg(src4 + threadIdx.x + i * 128);
+        __syncthreads();
+    }
+    constexpr int S = PAIR ? 2 * R : R;
+    const int lane = threadIdx.x & 31;
+    const int row0 = (static_cast<int>(blockIdx.x) * 4 + (threadIdx.x >> 5)) * R;
+    if (row0 >= N) return;
+    const int nsb = K / 256;
+    const size_t rb = static_cast<size_t>(nsb) * 82;
+    const int ib = lane >> 2;
+    const int l = lane & 3;
+    const int half_shift = 4 * (l >> 1);
+    const int qh_shift = 8 - 2 * l;
+
+    for (int g = static_cast<int>(blockIdx.y); g < items; g += static_cast<int>(gridDim.y)) {
+        const int mi = idx != nullptr ? idx[g] : g;
+        if (mi < 0) continue;
+        const char* wr[S];
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const size_t rr = static_cast<size_t>(min(row0 + r, N - 1)) * rb;
+            wr[r] = w0 + static_cast<size_t>(mi) * ws0 + rr;
+            if constexpr (PAIR) wr[R + r] = w1 + static_cast<size_t>(mi) * ws1 + rr;
+        }
+        const char* xc = x + static_cast<size_t>(g) * xs;
+        float acc[S];
+#pragma unroll
+        for (int s = 0; s < S; ++s) acc[s] = 0.0f;
+
+#pragma unroll 1
+        for (int sb = 0; sb < nsb; ++sb) {
+            const size_t blk = 8 * static_cast<size_t>(sb) + ib;
+            const float da = ld_f32(xc + K + 4 * blk);
+            const int2 aq = __ldg(reinterpret_cast<const int2*>(xc + 32 * blk + 8 * l));
+            unsigned d_u[S], qs_u[S], sg_u[S], qh_u[S], sc_u[S];
+#pragma unroll
+            for (int s = 0; s < S; ++s) {
+                const char* p = wr[s] + 82 * sb;
+                d_u[s]  = ld_u16(p);
+                qs_u[s] = ld_u8(p + 2 + lane);
+                sg_u[s] = ld_u8(p + 34 + lane);
+                qh_u[s] = ld_u8(p + 66 + ib);
+                sc_u[s] = ld_u8(p + 74 + ib);
+            }
+#pragma unroll
+            for (int s = 0; s < S; ++s) {
+                const float d = __fmul_rn(h2f(d_u[s]), 0.125f);
+                const unsigned gidx = qs_u[s] | ((qh_u[s] << qh_shift) & 0x300u);
+                const std::uint64_t gv = s_g64[gidx];
+                const int w0v = sgn4_nz(static_cast<unsigned>(gv), sg_u[s]);
+                const int w1v = sgn4_nz(static_cast<unsigned>(gv >> 32), sg_u[s] >> 4);
+                const int sc = 2 * static_cast<int>((sc_u[s] >> half_shift) & 15u) + 1;
+                const float dsc = __fmul_rn(d, static_cast<float>(sc));
+                const int isum = dp4a_s8(w1v, aq.y, dp4a_s8(w0v, aq.x, 0));
+                acc[s] = __fmaf_rn(static_cast<float>(isum), __fmul_rn(dsc, da), acc[s]);
+            }
+        }
+#pragma unroll
+        for (int s = 0; s < S; ++s) acc[s] = butterfly1(acc[s]);
+        if (lane == 0) {
+            const size_t yoff = static_cast<size_t>(g) * static_cast<size_t>(N);
+#pragma unroll
+            for (int s = 0; s < S; ++s) {
+                const int row = row0 + (s % R);
+                float* y = (PAIR && s >= R) ? y1 : y0;
+                if (row < N) y[yoff + row] = acc[s];
+            }
+        }
+    }
+}
+
+template <int R, bool PAIR, int MINB>
+__global__ void __launch_bounds__(128, MINB) iq3s_1col_smem_k(
+    const char* __restrict__ w0, size_t ws0, const char* __restrict__ w1, size_t ws1,
+    const int32_t* __restrict__ idx, const char* __restrict__ x, size_t xs,
+    float* __restrict__ y0, float* __restrict__ y1, int K, int N, int items)
+{
+    alignas(16) __shared__ std::uint32_t s_iq3s[512];
+    {
+        const uint4* src4 = reinterpret_cast<const uint4*>(iq3s_grid);
+        uint4* dst4 = reinterpret_cast<uint4*>(s_iq3s);
+        dst4[threadIdx.x] = __ldg(src4 + threadIdx.x);
+        __syncthreads();
+    }
+    constexpr int S = PAIR ? 2 * R : R;
+    const int lane = threadIdx.x & 31;
+    const int row0 = (static_cast<int>(blockIdx.x) * 4 + (threadIdx.x >> 5)) * R;
+    if (row0 >= N) return;
+    const int nsb = K / 256;
+    const size_t rb = static_cast<size_t>(nsb) * 110;
+    const int ib = lane >> 2;
+    const int l = lane & 3;
+    const int sc_shift = 4 * (ib & 1);
+    const int qh_sh0 = 8 - 2 * l;
+    const int qh_sh1 = 7 - 2 * l;
+
+    for (int g = static_cast<int>(blockIdx.y); g < items; g += static_cast<int>(gridDim.y)) {
+        const int mi = idx != nullptr ? idx[g] : g;
+        if (mi < 0) continue;
+        const char* wr[S];
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const size_t rr = static_cast<size_t>(min(row0 + r, N - 1)) * rb;
+            wr[r] = w0 + static_cast<size_t>(mi) * ws0 + rr;
+            if constexpr (PAIR) wr[R + r] = w1 + static_cast<size_t>(mi) * ws1 + rr;
+        }
+        const char* xc = x + static_cast<size_t>(g) * xs;
+        float acc[S];
+#pragma unroll
+        for (int s = 0; s < S; ++s) acc[s] = 0.0f;
+
+#pragma unroll 1
+        for (int sb = 0; sb < nsb; ++sb) {
+            const size_t blk = 8 * static_cast<size_t>(sb) + ib;
+            const float da = ld_f32(xc + K + 4 * blk);
+            const int2 aq = __ldg(reinterpret_cast<const int2*>(xc + 32 * blk + 8 * l));
+#pragma unroll
+            for (int s = 0; s < S; ++s) {
+                const char* p = wr[s] + 110 * sb;
+                const float d = h2f(ld_u16(p));
+                const unsigned q01 = ld_u16(p + 2 + 2 * lane);
+                const unsigned sg_b = ld_u8(p + 74 + lane);
+                const unsigned qh_b = ld_u8(p + 66 + ib);
+                const unsigned sc_b = ld_u8(p + 106 + (ib >> 1));
+                const unsigned i1 = (q01 & 255u) | ((qh_b << qh_sh0) & 256u);
+                const unsigned i2 = (q01 >> 8) | ((qh_b << qh_sh1) & 256u);
+                const int w0v = sgn4_nz(s_iq3s[i1], sg_b);
+                const int w1v = sgn4_nz(s_iq3s[i2], sg_b >> 4);
+                const int sc = 1 + 2 * static_cast<int>((sc_b >> sc_shift) & 15u);
+                const float dsc = __fmul_rn(d, static_cast<float>(sc));
+                const int isum = dp4a_s8(w1v, aq.y, dp4a_s8(w0v, aq.x, 0));
+                acc[s] = __fmaf_rn(static_cast<float>(isum), __fmul_rn(dsc, da), acc[s]);
+            }
+        }
+#pragma unroll
+        for (int s = 0; s < S; ++s) acc[s] = butterfly1(acc[s]);
+        if (lane == 0) {
+            const size_t yoff = static_cast<size_t>(g) * static_cast<size_t>(N);
+#pragma unroll
+            for (int s = 0; s < S; ++s) {
+                const int row = row0 + (s % R);
+                float* y = (PAIR && s >= R) ? y1 : y0;
+                if (row < N) y[yoff + row] = acc[s];
+            }
+        }
+    }
+}
+
+__global__ void __launch_bounds__(64, 8) q8_1col_nw2_k(
+    const char* __restrict__ w0, const char* __restrict__ x, float* __restrict__ y0, int K, int N)
+{
+    constexpr int R = 2;
+    const int lane = threadIdx.x & 31;
+    const int row0 = (static_cast<int>(blockIdx.x) * 2 + (threadIdx.x >> 5)) * R;
+    if (row0 >= N) return;
+    const int nb = K / 32;
+    const size_t rb = static_cast<size_t>(nb) * 34;
+    const char* wr[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) wr[r] = w0 + static_cast<size_t>(min(row0 + r, N - 1)) * rb;
+    float acc[R][1] = {{0.0f}, {0.0f}};
+    row_q8_0<1, R>(wr, nb, x, 0, K, 1, lane, acc);
+#pragma unroll
+    for (int r = 0; r < R; ++r) acc[r][0] = butterfly1(acc[r][0]);
+    if (lane == 0) {
+#pragma unroll
+        for (int r = 0; r < R; ++r) if (row0 + r < N) y0[row0 + r] = acc[r][0];
+    }
+}
+
+__global__ void __launch_bounds__(64, 8) q8_1col_pair_nw2_k(
+    const char* __restrict__ w0, const char* __restrict__ w1, const char* __restrict__ x,
+    float* __restrict__ y0, float* __restrict__ y1, int K, int N)
+{
+    const int lane = threadIdx.x & 31;
+    const int row = static_cast<int>(blockIdx.x) * 2 + (threadIdx.x >> 5);
+    if (row >= N) return;
+    const int nb = K / 32;
+    const size_t rb = static_cast<size_t>(nb) * 34;
+    const size_t off = static_cast<size_t>(row) * rb;
+    const char* wr[2] = {w0 + off, w1 + off};
+    float acc[2][1] = {{0.0f}, {0.0f}};
+    row_q8_0<1, 2>(wr, nb, x, 0, K, 1, lane, acc);
+    const float v0 = butterfly1(acc[0][0]);
+    const float v1 = butterfly1(acc[1][0]);
+    if (lane == 0) {
+        y0[row] = v0;
+        y1[row] = v1;
+    }
+}
+
+/// Dedicated 0-ULP sub-warp Q8_0 grouped GEMV for K == 192 (attn_k_b: 6 Q8_0 blocks, 16 lanes/row = 2x lane util!).
+__global__ void __launch_bounds__(128, 8) q8_k192_grouped_k(
+    const char* __restrict__ w0, size_t ws0, const char* __restrict__ x, size_t xs,
+    float* __restrict__ y0, int N, int items)
+{
+    const int lane = threadIdx.x & 31;
+    const int sub = lane >> 4;          // 0 or 1 (2 rows per warp!)
+    const int sl = lane & 15;           // 0..15
+    const int bl = sl >> 1;             // 0..7 (only 0..5 active for K=192)
+    const int part = sl & 1;            // 0 or 1 (16 bytes each)
+    const int row = (static_cast<int>(blockIdx.x) * 4 + (threadIdx.x >> 5)) * 2 + sub;
+    if (row >= N) return;
+    constexpr int K = 192;
+    constexpr size_t rb = 6u * 34u;
+    for (int g = static_cast<int>(blockIdx.y); g < items; g += static_cast<int>(gridDim.y)) {
+        float acc = 0.0f;
+        if (bl < 6) {
+            const char* xb = x + static_cast<size_t>(g) * xs;
+            const char* wr[1] = {w0 + static_cast<size_t>(g) * ws0 + static_cast<size_t>(row) * rb};
+            Q8Tile<1, 1> t;
+            q8_load<1, 1>(t, wr, xb, 0, K, 1, bl, part);
+            int sum = dp4a_s8(static_cast<int>(t.v[0][0]), t.a[0].x, 0);
+            sum = dp4a_s8(static_cast<int>(t.v[0][1]), t.a[0].y, sum);
+            sum = dp4a_s8(static_cast<int>(t.v[0][2]), t.a[0].z, sum);
+            sum = dp4a_s8(static_cast<int>(t.v[0][3]), t.a[0].w, sum);
+            acc = __fmul_rn(static_cast<float>(sum), __fmul_rn(t.dw[0], t.da[0]));
+        }
+#pragma unroll
+        for (int o = 8; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
+        if (sl == 0) y0[static_cast<size_t>(g) * static_cast<size_t>(N) + row] = acc;
+    }
+}
+
+/// Dedicated 0-ULP single-pass Q8_0 grouped GEMV for K == 512 (attn_v_b: 16 Q8_0 blocks, zero loop overhead!).
+__global__ void __launch_bounds__(64, 8) q8_k512_grouped_k(
+    const char* __restrict__ w0, size_t ws0, const char* __restrict__ x, size_t xs,
+    float* __restrict__ y0, int N, int items)
+{
+    constexpr int R = 2;
+    const int lane = threadIdx.x & 31;
+    const int bl = lane >> 1;           // 0..15 (exact 16 Q8_0 blocks = 512!)
+    const int part = lane & 1;
+    const int row0 = (static_cast<int>(blockIdx.x) * 2 + (threadIdx.x >> 5)) * R;
+    if (row0 >= N) return;
+    constexpr int K = 512;
+    constexpr size_t rb = 16u * 34u;
+    for (int g = static_cast<int>(blockIdx.y); g < items; g += static_cast<int>(gridDim.y)) {
+        const char* xb = x + static_cast<size_t>(g) * xs;
+        const char* wbase = w0 + static_cast<size_t>(g) * ws0;
+        const char* wr[R];
+#pragma unroll
+        for (int r = 0; r < R; ++r) wr[r] = wbase + static_cast<size_t>(min(row0 + r, N - 1)) * rb;
+        Q8Tile<1, R> t;
+        q8_load<1, R>(t, wr, xb, 0, K, 1, bl, part);
+        float acc[R];
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            int sum = dp4a_s8(static_cast<int>(t.v[r][0]), t.a[0].x, 0);
+            sum = dp4a_s8(static_cast<int>(t.v[r][1]), t.a[0].y, sum);
+            sum = dp4a_s8(static_cast<int>(t.v[r][2]), t.a[0].z, sum);
+            sum = dp4a_s8(static_cast<int>(t.v[r][3]), t.a[0].w, sum);
+            acc[r] = butterfly1(__fmul_rn(static_cast<float>(sum), __fmul_rn(t.dw[r], t.da[0])));
+        }
+        if (lane == 0) {
+            const size_t yoff = static_cast<size_t>(g) * static_cast<size_t>(N);
+#pragma unroll
+            for (int r = 0; r < R; ++r) if (row0 + r < N) y0[yoff + row0 + r] = acc[r];
+        }
+    }
+}
+
+std::atomic<uint32_t> g_iq2s_carved_mask{0};
+
+void ensure_iq2s_carveout_impl(cudaStream_t s) {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 32) return;
+    const uint32_t bit = 1u << dev;
+    if (g_iq2s_carved_mask.load(std::memory_order_relaxed) & bit) return;
+    if (s != nullptr) {
+        cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
+        if (cudaStreamGetCaptureInfo(s, &st, nullptr) == cudaSuccess && st != cudaStreamCaptureStatusNone) return;
+    }
+    (void)cudaFuncSetAttribute(iq2s_1col_smem_k<2, true>,  cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+    (void)cudaFuncSetAttribute(iq2s_1col_smem_k<1, true>,  cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+    (void)cudaFuncSetAttribute(iq2s_1col_smem_k<4, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+    (void)cudaFuncSetAttribute(iq2s_1col_smem_k<2, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+    (void)cudaGetLastError();
+    g_iq2s_carved_mask.fetch_or(bit, std::memory_order_relaxed);
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -431,9 +857,77 @@ void launch_r(const DArgs& a, int cap, cudaStream_t s) {
 
 template <int T, bool PAIR, int MODE>
 void launch_nc(int nc_max, const DArgs& a, int cap, cudaStream_t s) {
+    if constexpr (MODE == 0 && T == kTypeIQ2_S) {
+        if (nc_max <= 1 && a.ncols == 1 && g_rows_override.load(std::memory_order_relaxed) == 0) {
+            ensure_iq2s_carveout_impl(s);
+            const unsigned gy = static_cast<unsigned>(std::max(1, std::min(a.items, std::min(cap, kMaxGridY))));
+            if constexpr (PAIR) {
+                const bool use_r2 = (long long)((a.n_out + 1) / 2) * a.items >= 512;
+                if (use_r2) {
+                    const dim3 grid(static_cast<unsigned>((a.n_out + 7) / 8), gy, 1);
+                    iq2s_1col_smem_k<2, true><<<grid, 128, 0, s>>>(a.w0, a.ws0, a.w1, a.ws1, a.idx, a.x, a.xs, a.y0, a.y1, a.n_in, a.n_out, a.items);
+                } else {
+                    const dim3 grid(static_cast<unsigned>((a.n_out + 3) / 4), gy, 1);
+                    iq2s_1col_smem_k<1, true><<<grid, 128, 0, s>>>(a.w0, a.ws0, a.w1, a.ws1, a.idx, a.x, a.xs, a.y0, a.y1, a.n_in, a.n_out, a.items);
+                }
+            } else {
+                const bool use_r4 = (long long)((a.n_out + 3) / 4) * a.items >= 512;
+                if (use_r4) {
+                    const dim3 grid(static_cast<unsigned>((a.n_out + 15) / 16), gy, 1);
+                    iq2s_1col_smem_k<4, false><<<grid, 128, 0, s>>>(a.w0, a.ws0, nullptr, 0, a.idx, a.x, a.xs, a.y0, nullptr, a.n_in, a.n_out, a.items);
+                } else {
+                    const dim3 grid(static_cast<unsigned>((a.n_out + 7) / 8), gy, 1);
+                    iq2s_1col_smem_k<2, false><<<grid, 128, 0, s>>>(a.w0, a.ws0, nullptr, 0, a.idx, a.x, a.xs, a.y0, nullptr, a.n_in, a.n_out, a.items);
+                }
+            }
+            return;
+        }
+    }
+    if constexpr (MODE == 0 && T == kTypeIQ3_S) {
+        if (nc_max <= 1 && a.ncols == 1 && g_rows_override.load(std::memory_order_relaxed) == 0) {
+            const unsigned gy = static_cast<unsigned>(std::max(1, std::min(a.items, std::min(cap, kMaxGridY))));
+            if constexpr (PAIR) {
+                const dim3 grid(static_cast<unsigned>((a.n_out + 3) / 4), gy, 1);
+                iq3s_1col_smem_k<1, true, 10><<<grid, 128, 0, s>>>(a.w0, a.ws0, a.w1, a.ws1, a.idx, a.x, a.xs, a.y0, a.y1, a.n_in, a.n_out, a.items);
+            } else {
+                const dim3 grid(static_cast<unsigned>((a.n_out + 7) / 8), gy, 1);
+                iq3s_1col_smem_k<2, false, 10><<<grid, 128, 0, s>>>(a.w0, a.ws0, nullptr, 0, a.idx, a.x, a.xs, a.y0, nullptr, a.n_in, a.n_out, a.items);
+            }
+            return;
+        }
+    }
+    if constexpr (MODE == 0 && T == kTypeQ8_0) {
+        if (nc_max <= 1 && a.ncols == 1 && a.idx == nullptr && g_rows_override.load(std::memory_order_relaxed) == 0) {
+            if constexpr (!PAIR) {
+                if (a.items > 1 && a.n_in == 192) {
+                    const unsigned gy = static_cast<unsigned>(std::max(1, std::min(a.items, std::min(cap, kMaxGridY))));
+                    const dim3 grid(static_cast<unsigned>((a.n_out + 7) / 8), gy, 1);
+                    q8_k192_grouped_k<<<grid, 128, 0, s>>>(a.w0, a.ws0, a.x, a.xs, a.y0, a.n_out, a.items);
+                    return;
+                }
+                if (a.items > 1 && a.n_in == 512) {
+                    const unsigned gy = static_cast<unsigned>(std::max(1, std::min(a.items, std::min(cap, kMaxGridY))));
+                    const dim3 grid(static_cast<unsigned>((a.n_out + 3) / 4), gy, 1);
+                    q8_k512_grouped_k<<<grid, 64, 0, s>>>(a.w0, a.ws0, a.x, a.xs, a.y0, a.n_out, a.items);
+                    return;
+                }
+                if (a.items == 1 && a.n_out >= 512 && a.n_in >= 512) {
+                    const dim3 grid(static_cast<unsigned>((a.n_out + 3) / 4), 1, 1);
+                    q8_1col_nw2_k<<<grid, 64, 0, s>>>(a.w0, a.x, a.y0, a.n_in, a.n_out);
+                    return;
+                }
+            } else {
+                if (a.items == 1 && a.n_out >= 512 && a.n_in >= 512) {
+                    const dim3 grid(static_cast<unsigned>((a.n_out + 1) / 2), 1, 1);
+                    q8_1col_pair_nw2_k<<<grid, 64, 0, s>>>(a.w0, a.w1, a.x, a.y0, a.y1, a.n_in, a.n_out);
+                    return;
+                }
+            }
+        }
+    }
     // Q8_0 weights cost five load requests a block, so more rows a warp than 2 stops paying there; a pair carries two
     // matrices already and takes half the rows.
-    constexpr int kWide = (T == kTypeQ8_0) ? 2 : 4;
+    constexpr int kWide = (T == kTypeQ8_0 || T == kTypeIQ3_S) ? 2 : 4;
     if (nc_max <= 1) launch_r<T, 1, PAIR, MODE, PAIR ? 2 : kWide>(a, cap, s);
     else if (nc_max <= 2) launch_r<T, 2, PAIR, MODE, PAIR ? 2 : kWide>(a, cap, s);
     else if (nc_max <= 4) launch_r<T, 4, PAIR, MODE, PAIR ? 1 : kWide>(a, cap, s);
@@ -446,12 +940,23 @@ bool launch_type(int type, int nc_max, const DArgs& a, int cap, cudaStream_t s) 
         case kTypeQ8_0: launch_nc<kTypeQ8_0, PAIR, MODE>(nc_max, a, cap, s); return true;
         case kTypeQ4_K: launch_nc<kTypeQ4_K, PAIR, MODE>(nc_max, a, cap, s); return true;
         case kTypeQ6_K: launch_nc<kTypeQ6_K, PAIR, MODE>(nc_max, a, cap, s); return true;
+        case kTypeIQ3_S: launch_nc<kTypeIQ3_S, PAIR, MODE>(nc_max, a, cap, s); return true;
+        case kTypeIQ2_S: launch_nc<kTypeIQ2_S, PAIR, MODE>(nc_max, a, cap, s); return true;
         default: return false;
     }
 }
 
 int block_elems(int type) { return type == kTypeQ8_0 ? 32 : 256; }
-int block_bytes(int type) { return type == kTypeQ8_0 ? 34 : type == kTypeQ4_K ? 144 : 210; }
+int block_bytes(int type) {
+    switch (type) {
+        case kTypeQ8_0: return 34;
+        case kTypeQ4_K: return 144;
+        case kTypeQ6_K: return 210;
+        case kTypeIQ3_S: return 110;
+        case kTypeIQ2_S: return 82;
+        default: return 0;
+    }
+}
 
 void check_shape(const char* who, int type, int n_in, int n_out, int ncols, const void* s) {
     if (s == nullptr) throw std::invalid_argument(std::string(who) + ": a stream is required");
@@ -528,7 +1033,11 @@ bool run_window(const char* who, int type, const void* w1, size_t ws1, const voi
 
 void mmvq_set_rows_per_warp(int r) { g_rows_override.store(r, std::memory_order_relaxed); }
 
-bool mmvq_supported(int type) noexcept { return type == kTypeQ8_0 || type == kTypeQ4_K || type == kTypeQ6_K; }
+void prepare_decode_mv_device() { ensure_iq2s_carveout_impl(nullptr); }
+
+bool mmvq_supported(int type) noexcept {
+    return type == kTypeQ8_0 || type == kTypeQ4_K || type == kTypeQ6_K || type == kTypeIQ3_S || type == kTypeIQ2_S;
+}
 
 std::size_t mmvq_weight_bytes(int type, int n_in, int n_out) {
     switch (type) {
@@ -538,6 +1047,8 @@ std::size_t mmvq_weight_bytes(int type, int n_in, int n_out) {
         case kTypeQ8_0:
         case kTypeQ4_K:
         case kTypeQ6_K:
+        case kTypeIQ3_S:
+        case kTypeIQ2_S:
             if (n_in % block_elems(type) != 0) throw std::invalid_argument("mmvq_weight_bytes: n_in is not a whole number of blocks");
             return (std::size_t) (n_in / block_elems(type)) * block_bytes(type) * (std::size_t) n_out;
         default: throw std::invalid_argument("mmvq_weight_bytes: unsupported weight type " + std::to_string(type));
