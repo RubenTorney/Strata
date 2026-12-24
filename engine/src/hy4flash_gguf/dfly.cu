@@ -9,6 +9,7 @@
 #include "strata/kernels/elementwise.hpp"
 #include "strata/hy4flash_gguf/own.hpp"
 #include "strata/hy4flash_gguf/own_decode.hpp"
+#include "strata/hy4flash_gguf/peer_tier.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 
 #include <cuda_runtime.h>
@@ -532,7 +533,7 @@ bool DflyDrafter::bind(const DenseResidency& res, KvCache& cache, std::string& e
         err = "dfly bind: the target's token_embd/output are not [n_embd, vocab]";
         return false;
     }
-    if (tw.output_type != 30 && !own::mmvq_supported(tw.output_type)) {
+    if (tw.peer_lm == nullptr && tw.output_type != 30 && !own::mmvq_supported(tw.output_type)) {
         err = "dfly bind: the target's output type " + std::to_string(tw.output_type) + " has no matvec";
         return false;
     }
@@ -556,7 +557,7 @@ bool DflyDrafter::bind(const DenseResidency& res, KvCache& cache, std::string& e
     m.max_tokens = cache.max_tokens;
     m.pq_ok = true;
     for (int i = 0; i < 5; ++i)
-        m.pq_ok = m.pq_ok && mla_per_query_supported(m.kv_lora, m.n_rot, m.n_head, cache.fp16,
+        m.pq_ok = m.pq_ok && mla_per_query_supported(m.kv_lora, m.n_rot, m.n_head, kv_format(cache) != kKvF32,
                                                      m.layer[i][L_K_B].type, m.layer[i][L_V_B].type);
     {
         int elems = 0, bytes = 0;
@@ -602,12 +603,14 @@ bool DflyDrafter::bind(const DenseResidency& res, KvCache& cache, std::string& e
         {(void**) &m.c_in, f4(2 * n)}, {&m.c_q8, own::act_size(2 * n, 1)},
         {(void**) &m.cg, f4(m.n_corr)}, {(void**) &m.cu, f4(m.n_corr)},
         {&m.cff_q8, own::act_size(m.n_corr, 1)},
-        {(void**) &m.c_delta, f4(n)}, {(void**) &m.h_corr, f4(n)}, {&m.h_q8, own::act_size(n, 1)},
+        {(void**) &m.c_delta, f4(n)}, {(void**) &m.h_corr, f4(n)},
+        {&m.h_q8, own::act_size(n, m.has_lc ? DflyDrafter::kMaxK : 1)},
         {(void**) &m.lc_delta, f4(std::max(1, m.lc_rank))},
         {(void**) &m.logits_lc, f4(m.has_lc ? m.vocab : 1)},
         {(void**) &m.conf_in, f4(m.conf_with_lc ? (n + m.lc_rank) : 1)},
         {&m.lc_q8, own::act_size(std::max(32, m.lc_rank), 1)},
-        {(void**) &m.logits, f4(m.vocab)}, {(void**) &m.conf, f4(DflyDrafter::kMaxK)},
+        {(void**) &m.logits, f4((long long) (m.has_lc ? DflyDrafter::kMaxK : 1) * m.vocab)},
+        {(void**) &m.conf, f4(DflyDrafter::kMaxK)},
     };
     std::size_t total = 0;
     for (auto& e : plan) total += (e.second + 255) & ~(std::size_t) 255;
@@ -683,7 +686,8 @@ DflyResult DflyDrafter::propose(int32_t anchor, int a, const DflyContext& ctx, i
     {
         DflyTargetWeights now;
         std::string e2;
-        if (!dfly_target_weights(*m.res, now, e2) || now.token_embd != m.tw.token_embd || now.output != m.tw.output)
+        if (!dfly_target_weights(*m.res, now, e2) || now.token_embd != m.tw.token_embd ||
+            now.output != m.tw.output || now.peer_lm != m.tw.peer_lm)
             return refuse("the target's E/O moved since bind");
         for (int i = 0; i < 5; ++i) {
             const int b = m.layers[(std::size_t) i];
@@ -805,6 +809,21 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
     }
     own::rms_norm_block(x, F(G_OUT_NORM), hs, w, n, eps, s);
 
+    // For DFly2.1 (has_lc), base logits depend only on hs[1..k] and not on sequential correction tokens:
+    // project all k columns in ONE single-pass LM head read (cuts 7x output.weight reads -> 1x, or 0.5x on 2 GPUs!).
+    if (has_lc) {
+        const float* hs_draft = hs + (std::size_t) n;
+        if (tw.peer_lm != nullptr) {
+            if (!tw.peer_lm->lm_head_prefill(hs_draft, logits, k, s))
+                throw std::runtime_error("peer lm_head_prefill failed");
+        } else if (tw.output_type == 30) {
+            own::bf16_gemv_cols(hs_draft, static_cast<const uint16_t*>(tw.output), logits, n, vocab, k, s);
+        } else {
+            own::quantize_act(hs_draft, h_q8, n, k, s);
+            own::mmvq(tw.output_type, tw.output, h_q8, logits, n, vocab, k, s);
+        }
+    }
+
     // Keep correction-head picks on device. Break argmax ties by lowest ID.
     for (int j = 1; j <= k; ++j) {
         const float* hj = hs + (std::size_t) j * n;
@@ -812,23 +831,21 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
         own::rms_norm_block(hj, F(G_C_HNORM), c_in, 1, n, eps, s);       // H first
         own::rms_norm_block(prev, F(G_C_ENORM), c_in + n, 1, n, eps, s); // then E
         own::quantize_act(c_in, c_q8, 2 * n, 1, s);
-        own::mmvq(glob[G_C_GATE].type, glob[G_C_GATE].p, c_q8, cg, 2 * n, n_corr, 1, s);
-        own::mmvq(glob[G_C_UP].type, glob[G_C_UP].p, c_q8, cu, 2 * n, n_corr, 1, s);
+        if (glob[G_C_GATE].type != glob[G_C_UP].type ||
+            !own::mmvq_pair(glob[G_C_GATE].type, glob[G_C_GATE].p, glob[G_C_UP].p, c_q8, cg, cu, 2 * n, n_corr, 1, s)) {
+            own::mmvq(glob[G_C_GATE].type, glob[G_C_GATE].p, c_q8, cg, 2 * n, n_corr, 1, s);
+            own::mmvq(glob[G_C_UP].type, glob[G_C_UP].p, c_q8, cu, 2 * n, n_corr, 1, s);
+        }
         own::swiglu_quantize_act(cg, cu, cff_q8, n_corr, 1, s);
         if (has_lc) {
+            float* logits_j = logits + (std::size_t) (j - 1) * vocab;
             own::mmvq(glob[G_C_DOWN].type, glob[G_C_DOWN].p, cff_q8, lc_delta, n_corr, lc_rank, 1, s);
-            if (tw.output_type == 30) {
-                own::bf16_gemv_cols(hj, static_cast<const uint16_t*>(tw.output), logits, n, vocab, 1, s);
-            } else {
-                own::quantize_act(hj, h_q8, n, 1, s);
-                own::mmvq(tw.output_type, tw.output, h_q8, logits, n, vocab, 1, s);
-            }
             own::quantize_act(lc_delta, lc_q8, lc_rank, 1, s);
             own::mmvq(glob[G_C_OUT].type, glob[G_C_OUT].p, lc_q8, logits_lc, lc_rank, vocab, 1, s);
-            scaled_add_k<<<blocks_for(vocab), kThreads, 0, s>>>(logits, logits_lc, F(G_C_SLOT_SCALE),
+            scaled_add_k<<<blocks_for(vocab), kThreads, 0, s>>>(logits_j, logits_lc, F(G_C_SLOT_SCALE),
                                                                 std::min(j - 1, lc_slots - 1), vocab);
-            kernels::argmax_rows(logits, 1, vocab, arg_sc, d_ids + (j - 1), s);
-            kernels::logits_nonfinite_rows(logits, 1, vocab, d_flags + (std::size_t) (j - 1) * kernels::kNonfiniteBlocks, s);
+            kernels::argmax_rows(logits_j, 1, vocab, arg_sc, d_ids + (j - 1), s);
+            kernels::logits_nonfinite_rows(logits_j, 1, vocab, d_flags + (std::size_t) (j - 1) * kernels::kNonfiniteBlocks, s);
             if (conf_with_lc) {
                 check(cudaMemcpyAsync(conf_in, hj, (std::size_t) n * 4, cudaMemcpyDeviceToDevice, s), "conf h");
                 check(cudaMemcpyAsync(conf_in + n, lc_delta, (std::size_t) lc_rank * 4, cudaMemcpyDeviceToDevice, s), "conf lc");
@@ -840,7 +857,10 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
             own::mmvq(glob[G_C_DOWN].type, glob[G_C_DOWN].p, cff_q8, c_delta, n_corr, n, 1, s);
             check(cudaMemcpyAsync(h_corr, hj, (std::size_t) n * 4, cudaMemcpyDeviceToDevice, s), "h copy");
             kernels::add_inplace(h_corr, c_delta, n, s);
-            if (tw.output_type == 30) {
+            if (tw.peer_lm != nullptr) {
+                if (!tw.peer_lm->lm_head_prefill(h_corr, logits, 1, s))
+                    throw std::runtime_error("peer lm_head_prefill failed");
+            } else if (tw.output_type == 30) {
                 // The shared BF16 head consumes the original F32 activation, as in the target.
                 own::bf16_gemv_cols(h_corr, static_cast<const uint16_t*>(tw.output), logits,
                                                  n, vocab, 1, s);

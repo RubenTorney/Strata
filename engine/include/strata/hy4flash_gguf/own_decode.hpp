@@ -76,6 +76,9 @@ void mmvq(int type, const void* weights, const void* x, float* y, int n_in, int 
 /// mmvq(w1 -> y1) and mmvq(w2 -> y2), same type, shape and input, in one launch (bitwise the two calls).
 bool mmvq_pair(int type, const void* w1, const void* w2, const void* x, float* y1, float* y2, int n_in, int n_out,
                int ncols, void* stream);
+/// Fused 0-ULP single-token Q8_0 GEMV for two matrices sharing x with different output widths (n_out0, n_out1).
+bool mmvq_dual_q8(const void* w0, const void* w1, const void* x, float* y0, float* y1,
+                  int n_in, int n_out0, int n_out1, void* stream);
 
 /// Whether the single-column grouped entry points take (type, ncols): Q4_K / Q6_K / Q8_0 and ncols == 1.
 bool mmvq_grouped_supported(int type, int ncols);

@@ -364,8 +364,12 @@ void bf16_gemv_cols(const float* x, const std::uint16_t* w, float* y, std::int64
         const float* xc = x + (std::int64_t) c0 * n_in;
         float* yc = y + (std::int64_t) c0 * n_out;
         if (left >= 8) { bf16_launch<8>(xc, wv, yc, n_in, n_out, s); c0 += 8; }
-        else if (left >= 4) { bf16_launch<4>(xc, wv, yc, n_in, n_out, s); c0 += 4; }
-        else if (left >= 2) { bf16_launch<2>(xc, wv, yc, n_in, n_out, s); c0 += 2; }
+        else if (left == 7) { bf16_launch<7>(xc, wv, yc, n_in, n_out, s); c0 += 7; }
+        else if (left == 6) { bf16_launch<6>(xc, wv, yc, n_in, n_out, s); c0 += 6; }
+        else if (left == 5) { bf16_launch<5>(xc, wv, yc, n_in, n_out, s); c0 += 5; }
+        else if (left == 4) { bf16_launch<4>(xc, wv, yc, n_in, n_out, s); c0 += 4; }
+        else if (left == 3) { bf16_launch<3>(xc, wv, yc, n_in, n_out, s); c0 += 3; }
+        else if (left == 2) { bf16_launch<2>(xc, wv, yc, n_in, n_out, s); c0 += 2; }
         else { bf16_launch<1>(xc, wv, yc, n_in, n_out, s); c0 += 1; }
     }
 }

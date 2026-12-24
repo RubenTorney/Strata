@@ -381,7 +381,13 @@ void mla_project(const float* cur, const void* wq_a, int wq_a_type, const float*
     MatIn cur_im = cur_in;
     if (cur_im.q8 == nullptr)
         cur_im = mat_stage(cur_in.mc, cur, q8, n_embd, n_tok, stream, kSiteQA);
-    mat_apply(cur_im, wq_a_type, wq_a, out.q_resid, n_embd, q_lora, n_tok, stream, kSiteQA);
+    const bool fused_q_kv = (n_tok == 1 && wq_a_type == 8 && wkv_a_mqa_type == 8 &&
+                             cur_im.q8 != nullptr && !mat_gemm_path(cur_in.mc, n_tok, kSiteQA) &&
+                             !mat_gemm_path(cur_in.mc, n_tok, kSiteKVA) &&
+                             own::mmvq_dual_q8(wq_a, wkv_a_mqa, cur_im.q8, out.q_resid, kv_pe,
+                                               n_embd, q_lora, kv_lora + n_rot, stream));
+    if (!fused_q_kv)
+        mat_apply(cur_im, wq_a_type, wq_a, out.q_resid, n_embd, q_lora, n_tok, stream, kSiteQA);
     // Apply weighted RMS normalization in place.
     own::rms_norm_quant_block(out.q_resid, q_a_norm, out.q_resid, q8, n_tok, q_lora, rms_eps, stream);
     // Only stage the FP16 image here. The previous step already produced Q8_1.
@@ -396,9 +402,11 @@ void mla_project(const float* cur, const void* wq_a, int wq_a_type, const float*
 
     // ---- kv: one projection giving the latent and the rope part side by side. The same `cur` as the q
     // half, so the same Q8 - but `q8` now holds q_resid's, hence `curq` and not `q8`.
-    if (cur_in.q8 == nullptr)
-        cur_im = mat_stage(cur_in.mc, cur, q8, n_embd, n_tok, stream, kSiteKVA);
-    mat_apply(cur_im, wkv_a_mqa_type, wkv_a_mqa, kv_pe, n_embd, kv_lora + n_rot, n_tok, stream, kSiteKVA);
+    if (!fused_q_kv) {
+        if (cur_in.q8 == nullptr)
+            cur_im = mat_stage(cur_in.mc, cur, q8, n_embd, n_tok, stream, kSiteKVA);
+        mat_apply(cur_im, wkv_a_mqa_type, wkv_a_mqa, kv_pe, n_embd, kv_lora + n_rot, n_tok, stream, kSiteKVA);
+    }
     // The latent is the FIRST kv_lora channels; only it is normed. Gathered rather than normed in place
     // because the rope part shares the row and must not be touched by the norm.
     gather_slice(kv_pe, out.kv_cmpr, kv_lora + n_rot, 0, kv_lora, 1, n_tok, stream);
@@ -2858,21 +2866,28 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
         }
     };
 
+    // Shadow shared_expert on peer GPU 1 (decode n_tok == 1 on non-peer MoE blocks):
+    // kick immediately from cur_im.q8 so GPU 1 finishes ~42us while GPU 0 runs routed experts (~350us)!
+    const bool use_peer_shexp = (n_tok == 1 && w.peer_gpu == nullptr && w.peer_shexp != nullptr && cur_im.q8 != nullptr);
+    if (use_peer_shexp) {
+        w.peer_shexp->kick(w.peer_shexp->ctx, w.peer_shexp->block, cur_im.q8, stream);
+    }
+
     // Fork only when the caller supplies a separate Q8 copy of cur. The routed path
     // overwrites the fallback buffer while the shared stream would still be reading it.
     // Run the shared expert on exactly one branch to avoid adding its output twice.
     static const char* shared_stream_flag = std::getenv("STRATA_HY4_FLASH_ASYNC_SHARED_STREAM");
-    const bool fork_shared = asynchronous && cur_in.q8 != nullptr && shared_stream_flag &&
+    const bool fork_shared = !use_peer_shexp && asynchronous && cur_in.q8 != nullptr && shared_stream_flag &&
         std::atoi(shared_stream_flag) != 0 && w.async_group->shared_stream &&
         w.async_group->shared_fork_event && w.async_group->shared_join_event && w.async_group->shared_q8;
     static const char* early_flag = std::getenv("STRATA_HY4_FLASH_ASYNC_SHARED_EARLY");
-    const bool early_shared = !fork_shared && asynchronous && early_flag && std::atoi(early_flag) != 0;
+    const bool early_shared = !use_peer_shexp && !fork_shared && asynchronous && early_flag && std::atoi(early_flag) != 0;
     static const char* compact_flag = std::getenv("STRATA_HY4_FLASH_ASYNC_COMPACT_MISS");
     const bool compact_miss = asynchronous && compact_flag && std::atoi(compact_flag) != 0;
 
     // Keep GEMM on its bound stream when processing prompt chunks.
     ShexpStream* fork = nullptr;
-    if (!asynchronous && w.peer_gpu == nullptr && shexp_stream_on() && cur_in.q8 != nullptr && !mat_gemm_path(cur_in.mc, n_tok))
+    if (!use_peer_shexp && !asynchronous && w.peer_gpu == nullptr && shexp_stream_on() && cur_in.q8 != nullptr && !mat_gemm_path(cur_in.mc, n_tok))
         fork = shexp_stream();
     if (fork != nullptr) {
         if (cudaEventRecord(fork->fork, static_cast<cudaStream_t>(stream)) != cudaSuccess ||
@@ -3453,7 +3468,7 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
     capture_probe(stream, "routed_up");
 
     // Start the shared expert here if it was not already dispatched to its own stream.
-    if (fork == nullptr && !fork_shared && !early_shared && !peer_ran_shared) {
+    if (!use_peer_shexp && fork == nullptr && !fork_shared && !early_shared && !peer_ran_shared) {
         if (cur_in.q8 == nullptr)
             cur_im = mat_stage(cur_in.mc, cur, q8, n_embd, n_tok, stream, kSiteShexpGU);
         shared_expert(stream, q8_sh);
@@ -3485,7 +3500,15 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
                               (((reinterpret_cast<std::uintptr_t>(out) | reinterpret_cast<std::uintptr_t>(shexp) |
                                  reinterpret_cast<std::uintptr_t>(w.post_norm) | reinterpret_cast<std::uintptr_t>(w.hc_residual) |
                                  reinterpret_cast<std::uintptr_t>(w.hc_out)) & 15u) == 0);
-    if (fused_hc_out) {
+    if (use_peer_shexp) {
+        if (fused_hc_out && trace == nullptr) {
+            w.peer_shexp->receive_post_rms(w.peer_shexp->ctx, w.peer_shexp->block, out, w.post_norm,
+                                           w.hc_residual, w.hc_post, w.hc_out, rms_eps, stream);
+        } else {
+            w.peer_shexp->receive_add_rms(w.peer_shexp->ctx, w.peer_shexp->block, out,
+                                          trace != nullptr ? shexp : nullptr, w.post_norm, rms_eps, stream);
+        }
+    } else if (fused_hc_out) {
         add_post_rms_streams_k<<<1, 512, 0, static_cast<cudaStream_t>(stream)>>>(
             out, shexp, w.post_norm, w.hc_residual, w.hc_post, w.hc_out, n_embd, rms_eps);
     } else {

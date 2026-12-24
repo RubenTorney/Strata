@@ -88,8 +88,8 @@ __device__ __forceinline__ std::uint32_t sbyte(const std::uint32_t* wr, int off)
     return (wr[off >> 2] >> (8 * (off & 3))) & 0xffu;
 }
 __device__ __forceinline__ std::uint32_t sgn4_nz(std::uint32_t g, std::uint32_t sg) {
-    const std::uint32_t b = (sg & 1u) | ((sg & 2u) << 7) | ((sg & 4u) << 14) | ((sg & 8u) << 21);
-    const std::uint32_t m = b * 0xffu;
+    const std::uint32_t b = ((sg & 0xFu) * 0x00204081u) & 0x01010101u;
+    const std::uint32_t m = (b << 8) - b;
     return (g ^ m) + b;
 }
 
@@ -663,11 +663,22 @@ bool launch_cfg(const Params& p, int n, std::int64_t w_rows, std::int64_t max_ro
 template <int TYPE, bool MMA>
 bool launch_type(const Params& p, int cfg, int n, std::int64_t w_rows, std::int64_t max_rows, cudaStream_t st) {
     switch (cfg) {
-        case 0: return launch_cfg<TYPE, 64, 32, 16, 32, MMA>(p, n, w_rows, max_rows, st);
+        case 0:
+            if constexpr ((TYPE == kTypeIQ2_S || TYPE == kTypeIQ3_S) && MMA) {
+                if (w_rows >= 128 && (w_rows & 127) == 0)
+                    return launch_cfg<TYPE, 128, 32, 32, 32, MMA>(p, n, w_rows, max_rows, st);
+            }
+            return launch_cfg<TYPE, 64, 32, 16, 32, MMA>(p, n, w_rows, max_rows, st);
         case 1:
             if constexpr (TYPE == kTypeIQ2_S && MMA) {
+                if (n >= 8 && w_rows >= 256 && (w_rows & 255) == 0)
+                    return launch_cfg<TYPE, 256, 64, 64, 32, MMA>(p, n, w_rows, max_rows, st);
                 if (n >= 8 && w_rows >= 128 && (w_rows & 127) == 0)
-                    return launch_cfg<TYPE, 128, 64, 64, 32, MMA>(p, n, w_rows, max_rows, st);
+                    return launch_cfg<TYPE, 128, 64, 32, 32, MMA>(p, n, w_rows, max_rows, st);
+            }
+            if constexpr (TYPE == kTypeIQ3_S && MMA) {
+                if (n >= 8 && w_rows >= 128 && (w_rows & 127) == 0)
+                    return launch_cfg<TYPE, 128, 64, 32, 32, MMA>(p, n, w_rows, max_rows, st);
             }
             return launch_cfg<TYPE, 64, 64, 32, 32, MMA>(p, n, w_rows, max_rows, st);
         default: return launch_cfg<TYPE, 128, 128, 64, 32, MMA>(p, n, w_rows, max_rows, st);

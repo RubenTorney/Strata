@@ -74,6 +74,24 @@ struct PeerLmHeadSpec {
     std::size_t bytes = 0;
 };
 
+struct PeerShexpSpec {
+    int block = -1;
+    int gate_type = 0, up_type = 0, down_type = 0;
+    uint64_t gate_off = 0, up_off = 0, down_off = 0;
+    std::size_t gate_bytes = 0, up_bytes = 0, down_bytes = 0;
+};
+
+struct PeerShexpHandle {
+    int block = -1;
+    void* ctx = nullptr;
+    void (*kick)(void* ctx, int block, const void* cur_q8_d0, void* stream0) = nullptr;
+    void (*receive_post_rms)(void* ctx, int block, float* out_d0, const float* post_norm_d0,
+                             const float* residual_d0, const float* hc_post_d0, float* hc_out_d0,
+                             float rms_eps, void* stream0) = nullptr;
+    void (*receive_add_rms)(void* ctx, int block, float* out_d0, float* shexp_copy_d0,
+                            const float* post_norm_d0, float rms_eps, void* stream0) = nullptr;
+};
+
 /// Thread-safe virtual-offset reader (supports multi-shard GGUF transparently).
 using PeerReadFn = std::function<bool(uint64_t offset, void* dst, std::size_t bytes)>;
 
@@ -91,7 +109,8 @@ public:
               const PeerLmHeadSpec* lm_spec,
               const std::vector<PeerDenseBlockSpec>* attn_specs,
               int n_blocks, int n_embd, int n_expert, int top_k, int expert_dim, int expert_ff,
-              float swiglu_clamp, std::string& err);
+              float swiglu_clamp, std::string& err,
+              const std::vector<PeerShexpSpec>* shexp_specs = nullptr);
 
     bool active() const noexcept;
     bool has_block(int block) const noexcept;
@@ -100,6 +119,9 @@ public:
     int layer_count() const noexcept;
     std::size_t vram_bytes() const noexcept;
     const PeerLayerHandle* handle(int block) const noexcept;
+    bool has_shexp(int block) const noexcept;
+    bool has_shexp_tp() const noexcept;
+    const PeerShexpHandle* shexp_handle(int block) const noexcept;
 
     /// 2-GPU 50/50 split BF16 LM head: single-token CUDA-graph-capturable decode.
     void lm_head_decode(const float* reduced_d0, float* logits_d0, void* stream0) const;

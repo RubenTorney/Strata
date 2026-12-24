@@ -987,6 +987,12 @@ int run_impl(int argc, char** argv) {
         req.max_new = max_new;
         req.k_max = k_max;
         req.draft_path = dp;
+        if (const char* wv = flag_value(argc, argv, "--dfly-window")) {
+            if (!dfly_window_parse(wv, req.window)) {
+                std::fprintf(stderr, "hy4_flash: --dfly-window %s: fixed or confidence\n", wv);
+                return 2;
+            }
+        }
         req.sampler.temperature = 0.0f;  // greedy for exact baseline parity
         req.tail_last_row_only = true;
         std::vector<int32_t> produced;

@@ -87,6 +87,7 @@ namespace { struct OffloadNvtx { explicit OffloadNvtx(const char*){} }; }
 #ifndef _WIN32
 #include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -281,6 +282,13 @@ public:
         // DenseResidency destroys its Work (and joins the copy/CPU workers) before this mapping.
         for (const auto& range : registered_expert_ranges_)
             (void) cudaHostUnregister(reinterpret_cast<void*>(range.first));
+#ifndef _WIN32
+        if (anon_pinned_base_ != nullptr && anon_pinned_bytes_ > 0) {
+            ::munmap(anon_pinned_base_, anon_pinned_bytes_);
+            anon_pinned_base_ = nullptr;
+            anon_pinned_bytes_ = 0;
+        }
+#endif
     }
     bool ok() const { return true; } // ModelFile construction either maps all shards or throws.
     bool mapped() const { return true; }
@@ -288,7 +296,25 @@ public:
     /// A stable pointer to `bytes` at `file_offset`, or nullptr when there is no mapping or it would run off
     /// the end. Stable is the point: a device copy may read it after this returns.
     const void* at(uint64_t file_offset, std::size_t bytes) const {
+        if (!pinned_shadows_.empty() && bytes > 0) {
+            const auto it = std::upper_bound(
+                pinned_shadows_.begin(), pinned_shadows_.end(), file_offset,
+                [](uint64_t off, const ShadowRange& r) { return off < r.file_end; });
+            if (it != pinned_shadows_.end() && file_offset >= it->file_begin &&
+                file_offset + bytes <= it->file_end) {
+                return reinterpret_cast<const void*>(it->host_ptr + (file_offset - it->file_begin));
+            }
+        }
         return meta_.at(file_offset, bytes);
+    }
+
+    bool is_shadow_pinned(uint64_t file_offset, std::size_t bytes) const {
+        if (pinned_shadows_.empty() || bytes == 0) return false;
+        const auto it = std::upper_bound(
+            pinned_shadows_.begin(), pinned_shadows_.end(), file_offset,
+            [](uint64_t off, const ShadowRange& r) { return off < r.file_end; });
+        return it != pinned_shadows_.end() && file_offset >= it->file_begin &&
+               file_offset + bytes <= it->file_end;
     }
 
     // Opt-in decode supply: pin only expert tensor pages, not the Engram/dense portions of the
@@ -335,13 +361,150 @@ public:
             const auto status = cudaHostRegister(reinterpret_cast<void*>(range.first),
                 range.second - range.first, cudaHostRegisterReadOnly | cudaHostRegisterPortable);   // already Portable
             if (status != cudaSuccess) {
-                std::fprintf(stderr, "HY4_FLASH_PIN_EXPERT_MMAP failed: %s; bytes=%zu registered=%zu; falling back to staged copies\n",
-                             cudaGetErrorString(status), std::size_t(range.second - range.first), registered_expert_ranges_.size());
                 (void) cudaGetLastError();
                 for (const auto& live : registered_expert_ranges_)
                     (void) cudaHostUnregister(reinterpret_cast<void*>(live.first));
                 registered_expert_ranges_.clear();
                 (void) cudaGetLastError();
+                // Linux nvidia.ko rejects cudaHostRegister on file-backed mmap (cudaErrorNotSupported).
+                // Fall back to anonymous THP mmap + cudaHostRegister when ample host RAM is free
+                // (26+ GB/s direct PCIe Gen4 DMA, zero CPU staging copies & zero DDR4 contention with CPU experts!).
+                const char* anon_env = std::getenv("STRATA_HY4_FLASH_PIN_ANON_SHADOW");
+                const bool allow_anon = !anon_env || std::atoi(anon_env) != 0;
+                if (status == cudaErrorNotSupported && allow_anon) {
+                    std::vector<std::pair<uint64_t, std::size_t>> sorted_t = tensors;
+                    std::sort(sorted_t.begin(), sorted_t.end());
+                    // Respect BOTH host free RAM (-12 GiB headroom) AND Linux RLIMIT_MEMLOCK (-1.5 GiB headroom
+                    // for CUDA streams/mailboxes/staging) so partial pinning succeeds cleanly on stock 16 GiB ulimit!
+                    HostMemory hm{};
+                    uint64_t avail_ram = 0;
+                    if (host_available_memory(hm) && hm.available > 0) {
+                        avail_ram = hm.available;
+                    } else {
+                        // Fallback when systemd cgroup v2 lacks readable memory.max: read MemAvailable directly.
+                        if (FILE* mf = std::fopen("/proc/meminfo", "r")) {
+                            char line[256];
+                            while (std::fgets(line, sizeof(line), mf)) {
+                                unsigned long long kb = 0;
+                                if (std::sscanf(line, "MemAvailable: %llu kB", &kb) == 1) {
+                                    avail_ram = kb * 1024ull;
+                                    break;
+                                }
+                            }
+                            std::fclose(mf);
+                        }
+                    }
+                    std::size_t cap_bytes = avail_ram > (14ull << 30) ? static_cast<std::size_t>(avail_ram - (12ull << 30)) : 0u;
+                    struct rlimit rl{};
+                    if (::getrlimit(RLIMIT_MEMLOCK, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY) {
+                        const std::size_t lock_lim = static_cast<std::size_t>(rl.rlim_cur);
+                        const std::size_t lock_cap = lock_lim > (3ull << 30) ? (lock_lim - (2200ull << 20)) : 0u;
+                        cap_bytes = std::min(cap_bytes, lock_cap);
+                    }
+                    // Keep as many complete 3-tensor layers as fit inside cap_bytes (no half-pinned layers).
+                    std::vector<std::pair<uint64_t, std::size_t>> chosen_t;
+                    chosen_t.reserve(sorted_t.size());
+                    std::size_t total_need = 0;
+                    if (tensors.size() % 3 == 0) {
+                        for (std::size_t i = 0; i + 2 < tensors.size(); i += 3) {
+                            const std::size_t al0 = (tensors[i].second + 4095u) & ~std::size_t(4095u);
+                            const std::size_t al1 = (tensors[i + 1].second + 4095u) & ~std::size_t(4095u);
+                            const std::size_t al2 = (tensors[i + 2].second + 4095u) & ~std::size_t(4095u);
+                            if (total_need + al0 + al1 + al2 + (2u << 20) > cap_bytes) break;
+                            chosen_t.push_back(tensors[i]);
+                            chosen_t.push_back(tensors[i + 1]);
+                            chosen_t.push_back(tensors[i + 2]);
+                            total_need += al0 + al1 + al2;
+                        }
+                        std::sort(chosen_t.begin(), chosen_t.end());
+                    } else {
+                        for (const auto& t : sorted_t) {
+                            const std::size_t al = (t.second + 4095u) & ~std::size_t(4095u);
+                            if (total_need + al + (2u << 20) > cap_bytes) break;
+                            chosen_t.push_back(t);
+                            total_need += al;
+                        }
+                    }
+                    total_need = (total_need + (2u << 20) - 1u) & ~(std::size_t(2u << 20) - 1u);
+                    if (!chosen_t.empty() && total_need > 0) {
+                        sorted_t.swap(chosen_t);
+                        void* anon = ::mmap(nullptr, total_need, PROT_READ | PROT_WRITE,
+                                            MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                        if (anon != MAP_FAILED) {
+#if defined(MADV_HUGEPAGE)
+                            (void) ::madvise(anon, total_need, MADV_HUGEPAGE);
+#endif
+                            std::vector<ShadowRange> shadows;
+                            shadows.reserve(sorted_t.size());
+                            std::size_t dst_off = 0;
+                            bool src_ok = true;
+                            for (const auto& t : sorted_t) {
+                                if (!meta_.at(t.first, t.second)) { src_ok = false; break; }
+                                shadows.push_back({t.first, t.first + t.second,
+                                                   reinterpret_cast<uintptr_t>(anon) + dst_off});
+                                dst_off += (t.second + 4095u) & ~std::size_t(4095u);
+                            }
+                            if (src_ok) {
+                                const auto t_anon = std::chrono::steady_clock::now();
+                                const unsigned nthr = std::max(1u, std::min<unsigned>(12u, std::thread::hardware_concurrency()));
+                                std::atomic<std::size_t> next_idx{0};
+                                std::vector<std::thread> workers;
+                                workers.reserve(nthr);
+                                for (unsigned wi = 0; wi < nthr; ++wi) {
+                                    workers.emplace_back([&]() {
+                                        for (;;) {
+                                            const std::size_t idx = next_idx.fetch_add(1, std::memory_order_relaxed);
+                                            if (idx >= shadows.size()) break;
+                                            const auto& sh = shadows[idx];
+                                            const std::size_t sz = static_cast<std::size_t>(sh.file_end - sh.file_begin);
+                                            const void* src = meta_.at(sh.file_begin, sz);
+                                            std::memcpy(reinterpret_cast<void*>(sh.host_ptr), src, sz);
+#if defined(MADV_DONTNEED)
+                                            const uintptr_t s0 = (reinterpret_cast<uintptr_t>(src) + mask) & ~mask;
+                                            const uintptr_t s1 = (reinterpret_cast<uintptr_t>(src) + sz) & ~mask;
+                                            if (s1 > s0) (void) ::madvise(reinterpret_cast<void*>(s0), s1 - s0, MADV_DONTNEED);
+#endif
+                                        }
+                                    });
+                                }
+                                for (auto& th : workers) th.join();
+
+                                constexpr std::size_t kRegChunk = 256u << 20;
+                                bool reg_ok = true;
+                                for (std::size_t pos = 0; pos < total_need; pos += kRegChunk) {
+                                    const std::size_t len = std::min<std::size_t>(kRegChunk, total_need - pos);
+                                    const uintptr_t p0 = reinterpret_cast<uintptr_t>(anon) + pos;
+                                    const auto rc = cudaHostRegister(reinterpret_cast<void*>(p0), len, cudaHostRegisterPortable);
+                                    if (rc != cudaSuccess) {
+                                        std::fprintf(stderr, "HY4_FLASH_PIN_EXPERT_MMAP anon_shadow reg failed at %zu/%zu MiB: %s\n",
+                                                     pos >> 20, total_need >> 20, cudaGetErrorString(rc));
+                                        (void) cudaGetLastError();
+                                        reg_ok = false;
+                                        break;
+                                    }
+                                    registered_expert_ranges_.emplace_back(p0, p0 + len);
+                                }
+                                if (reg_ok) {
+                                    anon_pinned_base_ = anon;
+                                    anon_pinned_bytes_ = total_need;
+                                    pinned_shadows_.swap(shadows);
+                                    const double ms = std::chrono::duration<double, std::milli>(
+                                        std::chrono::steady_clock::now() - t_anon).count();
+                                    std::fprintf(stderr, "HY4_FLASH_PIN_EXPERT_MMAP anon_shadow ranges=%zu tensors=%zu bytes=%zu ms=%.1f\n",
+                                                 registered_expert_ranges_.size(), pinned_shadows_.size(), total_need, ms);
+                                    return true;
+                                }
+                                for (const auto& live : registered_expert_ranges_)
+                                    (void) cudaHostUnregister(reinterpret_cast<void*>(live.first));
+                                registered_expert_ranges_.clear();
+                                (void) cudaGetLastError();
+                            }
+                            ::munmap(anon, total_need);
+                        }
+                    }
+                }
+                std::fprintf(stderr, "HY4_FLASH_PIN_EXPERT_MMAP failed: %s; bytes=%zu registered=%zu; falling back to staged copies\n",
+                             cudaGetErrorString(status), std::size_t(range.second - range.first), registered_expert_ranges_.size());
                 return false;
             }
             registered_expert_ranges_.push_back(range);
@@ -359,6 +522,13 @@ public:
     }
     bool expert_pin_attempted() const { return expert_pin_attempted_; }
     bool expert_pin_ready() const { return !registered_expert_ranges_.empty(); }
+    bool is_pinned_ptr(const void* src, std::size_t bytes) const {
+        if (registered_expert_ranges_.empty() || !src || !bytes) return false;
+        const auto addr = reinterpret_cast<uintptr_t>(src);
+        const auto it = std::upper_bound(registered_expert_ranges_.begin(), registered_expert_ranges_.end(),
+            addr, [](uintptr_t p, const auto& range) { return p < range.second; });
+        return it != registered_expert_ranges_.end() && addr >= it->first && addr + bytes <= it->second;
+    }
 
     // CUDA validates the source extent against one registration per copy.
     size_t expert_copy_span(const void* src, size_t bytes) const {
@@ -568,6 +738,10 @@ private:
     std::unordered_map<std::string, std::size_t> dense_offsets_;
     ModelFile meta_;
     std::vector<uint8_t> chunk_;
+    struct ShadowRange { uint64_t file_begin; uint64_t file_end; uintptr_t host_ptr; };
+    std::vector<ShadowRange> pinned_shadows_;
+    void* anon_pinned_base_ = nullptr;
+    std::size_t anon_pinned_bytes_ = 0;
     std::vector<std::pair<uintptr_t, uintptr_t>> registered_expert_ranges_;
     bool expert_pin_attempted_ = false;
 };
@@ -685,8 +859,7 @@ private:
 };
 
 /// Leave enough device memory for forward scratch when admitting weights to the cache.
-bool room_for(std::size_t bytes) {
-    const std::size_t headroom = (std::size_t) 5 << 30;
+bool room_for(std::size_t bytes, std::size_t headroom = (std::size_t) 5 << 30) {
     const auto budget = strata::hy4_flash::own::device_budget(strata::hy4_flash::own::engine_device(), headroom);
     return budget.free_b > bytes + budget.reserve_b;   // a failed query leaves free_b at 0: no room, as before
 }
@@ -1198,36 +1371,56 @@ struct ExpertSlices {
         if (missing.empty()) return true;
         if (exclusive) return transfer_exclusive(a.block, a.stride, missing);
         const void* sources[kWays][3] = {};
-        bool direct = async_direct;
+        bool all_direct = async_direct;
+        bool any_direct = false;
+        bool plane_direct[kWays][3] = {};
         for(const Miss& m:missing) for(int r=0;r<3;++r) {
-            sources[m.pin_slot][r]=a.file->at(a.base[r]+(uint64_t)m.expert*a.stride[r],a.stride[r]);
-            if(!sources[m.pin_slot][r]) direct=false;
+            const void* s = a.file->at(a.base[r]+(uint64_t)m.expert*a.stride[r],a.stride[r]);
+            sources[m.pin_slot][r] = s;
+            const bool pd = async_direct && s != nullptr && a.file->is_pinned_ptr(s, a.stride[r]);
+            plane_direct[m.pin_slot][r] = pd;
+            if (pd) any_direct = true; else all_direct = false;
         }
-        if(!direct && async_parallel_pipeline)return stage_parallel_planes(a,missing,sources);
-        if (!direct) {
+        if(!all_direct && !any_direct && async_parallel_pipeline)return stage_parallel_planes(a,missing,sources);
+        // 1. Submit ALL pinned-direct planes IMMEDIATELY (26+ GB/s zero-copy DMA, zero CPU staging wait!)
+        if (any_direct) {
+            OffloadNvtx mark("hy4-flash.async_h2d_direct");
+            for (const Miss& m : missing) for (int r = 0; r < 3; ++r) {
+                if (!plane_direct[m.pin_slot][r]) continue;
+                if (a.file->copy_expert_async(a.destination[r]+(std::size_t)m.slot*a.destination_stride[r],
+                                              sources[m.pin_slot][r], a.stride[r], copy) != cudaSuccess) return false;
+                h2d_bytes += a.stride[r];
+            }
+        }
+        // 2. For any remaining unpinned misses, copy in parallel via pool->run (80+ GB/s DDR4, overlaps with
+        //    any already-submitted pinned-direct H2D!) and then submit H2D.
+        if (!all_direct) {
             OffloadNvtx mark("hy4-flash.async_mmap_to_pinned");
             std::atomic<bool> bad{false};
-            pool->run((int)missing.size(),[&](int i){
-                const Miss& m=missing[(std::size_t)i];
-                for(int r=0;r<3;++r) {
-                    const void* src=sources[m.pin_slot][r];
-                    if(!src) {
-                        auto* tmp=host.data()+(std::size_t)m.pin_slot*a.host_stride+a.host_plane[r];
-                        if(!a.file->pread_at(a.base[r]+(uint64_t)m.expert*a.stride[r],tmp,a.stride[r])) {bad.store(true);return;}
-                        src=tmp;
+            pool->run((int)missing.size(), [&](int i) {
+                const Miss& m = missing[(std::size_t)i];
+                for (int r = 0; r < 3; ++r) {
+                    if (plane_direct[m.pin_slot][r]) continue;
+                    const void* src = sources[m.pin_slot][r];
+                    if (!src) {
+                        auto* tmp = host.data()+(std::size_t)m.pin_slot*a.host_stride+a.host_plane[r];
+                        if (!a.file->pread_at(a.base[r]+(uint64_t)m.expert*a.stride[r], tmp, a.stride[r])) {
+                            bad.store(true); return;
+                        }
+                        src = tmp;
                     }
-                    std::memcpy(pin[m.pin_slot][r],src,a.stride[r]);
+                    std::memcpy(pin[m.pin_slot][r], src, a.stride[r]);
                 }
             });
-            if(bad.load()) return false;
-        }
-        // Independent stream only. Recording an event on a compute graph waiting for B would deadlock.
-        OffloadNvtx mark("hy4-flash.async_h2d");
-        for(const Miss& m:missing) for(int r=0;r<3;++r) {
-            const void* src=direct?sources[m.pin_slot][r]:pin[m.pin_slot][r];
-            if(a.file->copy_expert_async(a.destination[r]+(std::size_t)m.slot*a.destination_stride[r],
-                                         src,a.stride[r],copy)!=cudaSuccess) return false;
-            h2d_bytes+=a.stride[r];
+            if (bad.load()) return false;
+            OffloadNvtx mark2("hy4-flash.async_h2d_staged");
+            for (const Miss& m : missing) for (int r = 0; r < 3; ++r) {
+                if (plane_direct[m.pin_slot][r]) continue;
+                if (cudaMemcpyAsync(a.destination[r]+(std::size_t)m.slot*a.destination_stride[r],
+                                    pin[m.pin_slot][r], a.stride[r], cudaMemcpyHostToDevice, copy) != cudaSuccess)
+                    return false;
+                h2d_bytes += a.stride[r];
+            }
         }
         n_fetch+=(long)missing.size();
         if (async_device_plan && !enqueue_device_map()) return false;
@@ -2030,10 +2223,12 @@ if(cudaStreamCreateWithPriority(&copy,cudaStreamNonBlocking,hi_p)!=cudaSuccess)r
         // onto GPU 1 (freeing >3 GiB on GPU 0), room_for() already leaves >4 GiB headroom.
         const char* pt_env_r = std::getenv("STRATA_HY4_FLASH_PEER_TIER");
         const bool peer_dense_offloaded = (own::peer_device() >= 0) && (!pt_env_r || std::atoi(pt_env_r) != 0);
+        // When PeerDenseTP offloads attn_gate, wo1 and lm_head1 to GPU 1, GPU 0 DENSE_ARENA drops 8.0 -> 3.18 GiB!
+        const std::size_t peer_headroom = peer_dense_offloaded ? (std::size_t(3950) << 20) : (std::size_t(5) << 30);
         const std::size_t extra_reserve = peer_dense_offloaded ? std::size_t(0) : (std::size_t(2048) << 20);
         while ((reuse.p ? total() > reserve_bytes
-                        : !room_for(std::max(total(), reserve_bytes) + extra_reserve)) && !at_minimum()) {
-            f *= 0.9;
+                        : !room_for(std::max(total(), reserve_bytes) + extra_reserve, peer_headroom)) && !at_minimum()) {
+            f *= 0.96;
             rescale(f);
         }
         tier_capacity = std::max(total(), reserve_bytes);
@@ -2323,9 +2518,9 @@ if(cudaStreamCreateWithPriority(&copy,cudaStreamNonBlocking,hi_p)!=cudaSuccess)r
         bool direct = !exclusive && direct_on && gg->expert_pin_ready();
         std::vector<const char*> sources((std::size_t) n * 3);
         if (direct) for (int r = 0; r < 3; ++r) for (int i = 0; i < n; ++i) {
-            sources[(std::size_t) r * n + i] = static_cast<const char*>(gg->at(
-                base[r] + (uint64_t) want[(std::size_t) i] * stride[r], stride[r]));
-            direct = direct && sources[(std::size_t) r * n + i] != nullptr;
+            const void* src = gg->at(base[r] + (uint64_t) want[(std::size_t) i] * stride[r], stride[r]);
+            sources[(std::size_t) r * n + i] = static_cast<const char*>(src);
+            direct = direct && src != nullptr && gg->is_pinned_ptr(src, stride[r]);
         }
         if (exclusive && std::any_of(want.begin(), want.end(), [&](int e) {
                 return slot_of[block_id * n_expert + e] >= 0;
@@ -2805,7 +3000,13 @@ if(cudaStreamCreateWithPriority(&copy,cudaStreamNonBlocking,hi_p)!=cudaSuccess)r
             static const bool direct_option=[] {
                 const char* v=std::getenv("STRATA_HY4_FLASH_VERIFY_DIRECT_DMA");return v&&std::atoi(v)!=0;
             }();
-            const bool direct=direct_option && gg->expert_pin_ready();
+            bool direct=direct_option && gg->expert_pin_ready();
+            if (direct) {
+                for (const Miss& m : miss) for (int r = 0; r < 3; ++r) {
+                    const void* src = gg->at(base[r] + (uint64_t) m.expert * stride[r], stride[r]);
+                    if (!src || !gg->is_pinned_ptr(src, stride[r])) { direct = false; break; }
+                }
+            }
             { OffloadNvtx wait_nvtx("hy4-flash.previous_copy_wait");
             if (ev_copy_set[0]) cudaEventSynchronize(ev_copy[0]); }
             const auto t0 = std::chrono::steady_clock::now();
@@ -3598,6 +3799,24 @@ static bool init_peer_tier(std::unique_ptr<PeerExpertTier>& peer, const std::str
         ds.wo_bytes = (std::size_t) tensor_payload_bytes(*wo);
         attn_specs.push_back(ds);
     }
+    std::vector<PeerShexpSpec> shexp_specs;
+    for (int il = 0; il < n_blocks; ++il) {
+        if (g.layers[(std::size_t) il].expert_ordinal < 0) continue;
+        const TensorInfo* gs = gg.info(blk(il) + "ffn_gate_shexp.weight");
+        const TensorInfo* us = gg.info(blk(il) + "ffn_up_shexp.weight");
+        const TensorInfo* ds = gg.info(blk(il) + "ffn_down_shexp.weight");
+        if (!gs || !us || !ds) continue;
+        PeerShexpSpec sp{};
+        sp.block = il;
+        sp.gate_type = (int) gs->type; sp.up_type = (int) us->type; sp.down_type = (int) ds->type;
+        sp.gate_off = gg.data_start() + gs->offset;
+        sp.up_off = gg.data_start() + us->offset;
+        sp.down_off = gg.data_start() + ds->offset;
+        sp.gate_bytes = (std::size_t) tensor_payload_bytes(*gs);
+        sp.up_bytes = (std::size_t) tensor_payload_bytes(*us);
+        sp.down_bytes = (std::size_t) tensor_payload_bytes(*ds);
+        shexp_specs.push_back(sp);
+    }
     PeerReadFn reader = [&gg](uint64_t off, void* dst, std::size_t bytes) {
         return gg.pread_at(off, dst, bytes);
     };
@@ -3606,7 +3825,8 @@ static bool init_peer_tier(std::unique_ptr<PeerExpertTier>& peer, const std::str
                  has_lm ? &lm_spec : nullptr,
                  (int) attn_specs.size() == n_blocks ? &attn_specs : nullptr,
                  n_blocks, g.hidden_dim, experts, g.top_k, g.expert_dim, g.expert_ff,
-                 g.swiglu_clamp, err))
+                 g.swiglu_clamp, err,
+                 shexp_specs.empty() ? nullptr : &shexp_specs))
         return false;
     if (p->active()) peer = std::move(p);
     return true;
@@ -3670,8 +3890,9 @@ bool prepare_experts(const std::string& path, const Geometry& g, const ForwardOp
         return false;
     }
     if (!opt.resident_experts) {
-        // Touch every mapped file page once, without allocating a second copy of the GGUF.
+        // Collect non-peer trunk expert tensors in block order.
         std::vector<const TensorInfo*> tensors;
+        std::vector<std::pair<uint64_t, std::size_t>> pin_ranges;
         for (int il = 0; il < blocks; ++il) {
             if (g.layers[il].expert_ordinal < 0) continue;
             if (res.work->peer && res.work->peer->has_block(il)) continue;
@@ -3679,14 +3900,26 @@ bool prepare_experts(const std::string& path, const Geometry& g, const ForwardOp
                 const auto* t = file.info(blk(il) + role);
                 if (!t) { err = "missing trunk expert tensor: " + blk(il) + role; return false; }
                 tensors.push_back(t);
+                pin_ranges.emplace_back(file.data_start() + t->offset, (std::size_t) tensor_payload_bytes(*t));
             }
         }
+        // Pin expert tensors during model startup (outside TTFT!) so shadow-pinned tensors are not double-warmed.
+        const char* pin_env = std::getenv("STRATA_HY4_FLASH_PIN_EXPERT_MMAP");
+        if (pin_env && std::atoi(pin_env) != 0 && file.mapped() && !s.pools_full && !file.expert_pin_attempted()) {
+            if (!file.pin_expert_ranges(pin_ranges))
+                std::fprintf(stderr, "HY4_FLASH_PIN_EXPERT_MMAP initialization unavailable; using staged copies\n");
+        }
+        // Touch remaining unpinned mapped file pages once, without allocating a second copy of the GGUF.
         std::sort(tensors.begin(), tensors.end(), [](auto* a, auto* b) { return a->offset < b->offset; });
         std::vector<uint8_t> scratch;
         for (const auto* t : tensors) {
             const uint64_t from = file.data_start() + t->offset;
             const size_t size = tensor_payload_bytes(*t);
             if (file.mapped()) {
+                if (file.is_shadow_pinned(from, size)) {
+                    res.host_bytes += size;
+                    continue;
+                }
                 if (!size || warm_range(file.at(from, size), size) != size) {
                     err = "invalid expert range: " + t->name; return false;
                 }
@@ -4202,6 +4435,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         const char* roles[] = {"ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"};
         for (int il = 0; il < n_blocks; ++il) {
             if (g.layers[(std::size_t) il].expert_ordinal < 0) continue;
+            if (wk.peer && wk.peer->has_block(il)) continue;
             for (const char* role : roles) {
                 const TensorInfo* t = gg.info(blk(il) + role);
                 if (!t) { err = "pin expert mmap: missing expert tensor"; return false; }
@@ -4933,7 +5167,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             const auto* kb = gg.info(blk(il) + "attn_k_b.weight");
             const auto* vb = gg.info(blk(il) + "attn_v_b.weight");
             if (!kb || !vb || !mla_per_query_supported(g.kv_lora_rank, g.rope_dim,
-                    g.layers[il].n_heads, opt.cache->fp16, (int)kb->type, (int)vb->type)) {
+                    g.layers[il].n_heads, kv_format(*opt.cache) != kKvF32, (int)kb->type, (int)vb->type)) {
                 verify_geometry = false;
                 break;
             }
@@ -5243,7 +5477,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             return v != nullptr && std::atoi(v) != 0;
         }();
         const bool pq_merged = pq_meta.n_kv != nullptr && !pq_loop_env &&
-                               mla_per_query_supported(kv_lora, n_rot, n_head, opt.cache->fp16, kb.type, vb.type);
+                               mla_per_query_supported(kv_lora, n_rot, n_head, kv_format(*opt.cache) != kKvF32, kb.type, vb.type);
         const bool per_query = pq_merged || ((per_query_env || opt.exact_columns) && opt.cache != nullptr &&
                                              nt >= 2 && nt <= kGemmT);
         // Sized by the RESERVED context, not by how long the sequence is now: a buffer that grows every
@@ -5788,7 +6022,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                             : gg.at(gg.data_start() + nts[r]->offset + (std::size_t)e * nper[r], b);
                         if (!src) return;
                         void* dst = static_cast<char*>(slot_base) + noff[r] + (std::size_t)e * nper[r];
-                        ops.push_back({src, dst, b, slot >= 0, gg.expert_pin_ready()});
+                        ops.push_back({src, dst, b, slot >= 0, slot < 0 && gg.is_pinned_ptr(src, b)});
                         (slot >= 0 ? pd2d : ph2d) += b;
                         e += run;
                     }
@@ -5947,7 +6181,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                             if (cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, stream) != cudaSuccess) {
                                 err = "layer-major: expert D2D failed"; return false;
                             }
-                        } else if (!gg.expert_pin_ready() && bytes >= (1u << 20)) {
+                        } else if (!gg.is_pinned_ptr(src, bytes) && bytes >= (1u << 20)) {
                             // Double-buffered multi-threaded pinned DMA staging: overlaps 100+ GB/s DDR4 memcpy
                             // with full 24 GB/s PCIe Gen4 pinned H2D when Linux mmap cannot be cudaHostRegistered.
                             static struct LmPinRing {
@@ -6096,6 +6330,9 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                 }
             }
             mw.routed_up = ru.p;    mw.routed_up_type = ru.type;
+            if (nt == 1 && !peer_layer && wk.peer && wk.peer->has_shexp(il)) {
+                mw.peer_shexp = wk.peer->shexp_handle(il);
+            }
             mw.gate_shexp = gs.p;   mw.gate_shexp_type = gs.type;
             mw.up_shexp = us.p;     mw.up_shexp_type = us.type;
             mw.down_shexp = ds.p;   mw.down_shexp_type = ds.type;
@@ -6577,16 +6814,29 @@ bool dfly_target_weights(const DenseResidency& res, DflyTargetWeights& out, std:
     const auto& m = res.slots.back()->by_name;
     const auto e = m.find("token_embd.weight");
     const auto o = m.find("output.weight");
-    if (e == m.end() || e->second.p == nullptr || o == m.end() || o->second.p == nullptr) {
+    const PeerExpertTier* peer_lm = (res.work->peer && res.work->peer->has_lm_head_tp()) ? res.work->peer.get() : nullptr;
+    if (e == m.end() || e->second.p == nullptr || (peer_lm == nullptr && (o == m.end() || o->second.p == nullptr))) {
         err = "dfly_target_weights: the residency holds no token_embd/output (run a pass with logits first)";
         return false;
     }
     out.token_embd = e->second.p;
     out.token_embd_type = e->second.type;
     out.token_embd_shape = e->second.shape;
-    out.output = o->second.p;
-    out.output_type = o->second.type;
-    out.output_shape = o->second.shape;
+    if (peer_lm != nullptr) {
+        out.peer_lm = peer_lm;
+        out.output = nullptr;
+        out.output_type = 30;
+        if (res.file != nullptr) {
+            if (const auto* ow = res.file->gg.info("output.weight"); ow != nullptr) {
+                out.output_shape.assign(ow->shape.begin(), ow->shape.end());
+            }
+        }
+        if (out.output_shape.empty()) out.output_shape = e->second.shape;
+    } else {
+        out.output = o->second.p;
+        out.output_type = o->second.type;
+        out.output_shape = o->second.shape;
+    }
     return true;
 }
 

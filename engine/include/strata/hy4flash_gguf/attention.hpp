@@ -166,9 +166,11 @@ struct ExpertAsyncGroup {
 };
 
 struct PeerLayerHandle;
+struct PeerShexpHandle;
 
 struct LatentMoeWeights {
     const PeerLayerHandle* peer_gpu = nullptr;
+    const PeerShexpHandle* peer_shexp = nullptr;
     const float* hc_residual = nullptr;
     const float* hc_post = nullptr;
     float* hc_out = nullptr;
