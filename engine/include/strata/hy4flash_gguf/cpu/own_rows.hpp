@@ -32,7 +32,9 @@
 namespace strata::hy4_flash::cpu::own_rows {
 
 /// GGUF type ids of the weight formats the Hy4 experts use.
-inline constexpr int kTypeQ8_0 = 8, kTypeQ4_K = 12, kTypeQ6_K = 14, kTypeIQ3_S = 21, kTypeIQ2_S = 22;
+inline constexpr int kTypeQ8_0 = 8, kTypeQ2_K = 10, kTypeQ3_K = 11, kTypeQ4_K = 12, kTypeQ5_K = 13, kTypeQ6_K = 14,
+                     kTypeIQ2_XXS = 16, kTypeIQ2_XS = 17, kTypeIQ3_XXS = 18, kTypeIQ4_NL = 20, kTypeIQ3_S = 21,
+                     kTypeIQ2_S = 22, kTypeIQ4_XS = 23, kTypeMXFP4 = 39, kTypeNVFP4 = 40;
 /// Tokens (activation rows) one kernel call shares a weight row between; more are handled in chunks of this many.
 inline constexpr int kMaxTokens = 8;
 
@@ -52,17 +54,40 @@ using DotRowsFn = void (*)(const std::uint8_t* w, std::size_t row_bytes, std::in
 /// Rule E: k floats (a multiple of 32) -> k/32 ActBlocks at `out`.
 using QuantFn = void (*)(const float* x, std::int64_t k, void* out);
 
+DotRowsFn iq2_xxs_rows_fn();
+DotRowsFn iq2_xs_rows_fn();
+DotRowsFn iq2_s_rows_fn();
+DotRowsFn iq3_s_rows_fn();
+DotRowsFn iq3_xxs_rows_fn();
+DotRowsFn iq4_xs_rows_fn();
+DotRowsFn q2_k_rows_fn();
+DotRowsFn q3_k_rows_fn();
+DotRowsFn q5_k_rows_fn();
+DotRowsFn mxfp4_rows_fn();
+DotRowsFn nvfp4_rows_fn();
+
 struct Kernels {
     Tier tier;
     const char* name;
     QuantFn quant;
-    DotRowsFn q4k, q6k, q8_0, iq2s, iq3s;
+    DotRowsFn q4k, q6k, q8_0, iq2s = nullptr, iq3s = nullptr;
     DotRowsFn for_type(int type) const {
-        if (type == kTypeQ4_K) return q4k;
-        if (type == kTypeQ6_K) return q6k;
-        if (type == kTypeIQ2_S) return iq2s;
-        if (type == kTypeIQ3_S) return iq3s;
-        return q8_0;
+        switch (type) {
+            case kTypeQ2_K:    return q2_k_rows_fn();
+            case kTypeQ3_K:    return q3_k_rows_fn();
+            case kTypeQ4_K:    return q4k;
+            case kTypeQ5_K:    return q5_k_rows_fn();
+            case kTypeQ6_K:    return q6k;
+            case kTypeIQ2_XXS: return iq2_xxs_rows_fn();
+            case kTypeIQ2_XS:  return iq2_xs_rows_fn();
+            case kTypeIQ2_S:   return iq2s ? iq2s : iq2_s_rows_fn();
+            case kTypeIQ3_XXS: return iq3_xxs_rows_fn();
+            case kTypeIQ3_S:   return iq3s ? iq3s : iq3_s_rows_fn();
+            case kTypeIQ4_XS:  return iq4_xs_rows_fn();
+            case kTypeMXFP4:   return mxfp4_rows_fn();
+            case kTypeNVFP4:   return nvfp4_rows_fn();
+            default:           return q8_0;
+        }
     }
 };
 

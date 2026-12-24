@@ -897,11 +897,9 @@ inline std::string check_architecture_hy4_flash(const GgufFile& g) {
 
     // One attention head count per layer, including the draft block where present.
     const uint64_t blocks = g.get("hy_v4_flash.block_count")->u;
-    uint64_t mtp = 0;
-    if (const MetaValue* mv = g.get("hy_v4_flash.nextn_predict_layers")) {
-        if (!mv->is_num()) return "hy_v4_flash.nextn_predict_layers is not a number";
-        mtp = mv->u;
-    }
+    const MetaValue* mtp_v = g.get("hy_v4_flash.nextn_predict_layers");
+    if (mtp_v && !mtp_v->is_num()) return "hy_v4_flash.nextn_predict_layers is not a number";
+    const uint64_t mtp = mtp_v ? mtp_v->u : 0;
     if (mtp >= blocks) return "hy_v4_flash.nextn_predict_layers is not smaller than hy_v4_flash.block_count";
     const uint64_t columns = (g.get("hy_v4_flash.ple.ngram_size")->u - 1) *
                              g.get("hy_v4_flash.ple.heads_per_ngram")->u;
