@@ -3526,4 +3526,63 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
     if (e != cudaSuccess) throw std::runtime_error(std::string("latent_moe: ") + cudaGetErrorString(e));
 }
 
+void latent_moe_prepare(const float* cur, const LatentMoeWeights& w, int n_embd, int expert_dim,
+                        int expert_ff, int n_expert, int k, int n_tok, float routed_scale,
+                        float* routed_in_out, int32_t* ids_out, float* rw_out, float* shexp_out,
+                        void* scratch, void* stream, const MatIn& cur_in) {
+    char* p = static_cast<char*>(scratch);
+    auto take = [&p](std::size_t bytes) {
+        void* at = p;
+        p += (bytes + 15) & ~(std::size_t) 15;
+        return at;
+    };
+    const std::size_t f = sizeof(float);
+    float* logits = (float*) take((std::size_t) n_expert * n_tok * f);
+    float* sh_gate = (float*) take((std::size_t) expert_ff * n_tok * f);
+    float* sh_up = (float*) take((std::size_t) expert_ff * n_tok * f);
+    void* q8 = take(own::act_size(n_embd > expert_ff ? n_embd : expert_ff, n_tok));
+    void* q8_sh = take(own::act_size(expert_ff, n_tok));
+    MatIn cur_im = cur_in;
+    if (cur_im.q8 == nullptr) cur_im = mat_stage(cur_in.mc, cur, q8, n_embd, n_tok, stream, kSiteRoutedDn);
+    if (!mat_router_f32(cur_im.mc, w.gate_inp, cur, logits, n_embd, n_expert, n_tok, stream))
+        mat_f32(w.gate_inp, cur, logits, n_embd, n_expert, n_tok, stream);
+    own::router_sigmoid(logits, w.exp_probs_b, ids_out, rw_out, n_expert, k, n_tok, routed_scale, stream);
+    mat_apply(cur_im, w.routed_down_type, w.routed_down, routed_in_out, n_embd, expert_dim, n_tok, stream,
+              kSiteRoutedDn);
+    if (cur_in.q8 == nullptr)
+        cur_im = mat_stage(cur_in.mc, cur, q8, n_embd, n_tok, stream, kSiteShexpGU);
+    if (mat_gemm_path(cur_im.mc, n_tok, kSiteShexpGU) || w.gate_shexp_type != w.up_shexp_type ||
+        !own::mmvq_pair(w.gate_shexp_type, w.gate_shexp, w.up_shexp, cur_im.q8, sh_gate,
+                        sh_up, n_embd, expert_ff, n_tok, stream)) {
+        mat_apply(cur_im, w.gate_shexp_type, w.gate_shexp, sh_gate, n_embd, expert_ff, n_tok, stream,
+                  kSiteShexpGU);
+        mat_apply(cur_im, w.up_shexp_type, w.up_shexp, sh_up, n_embd, expert_ff, n_tok, stream,
+                  kSiteShexpGU);
+    }
+    if (mat_gemm_path(cur_im.mc, n_tok, kSiteShexpDn)) {
+        launch_pdl(swiglu_plain_k, grid_for((long long) expert_ff * n_tok), kBlock, 0,
+                   static_cast<cudaStream_t>(stream), sh_gate, sh_up, (long long) expert_ff * n_tok);
+        const MatIn h = mat_stage(cur_im.mc, sh_gate, q8_sh, expert_ff, n_tok, stream, kSiteShexpDn);
+        mat_apply(h, w.down_shexp_type, w.down_shexp, shexp_out, expert_ff, n_embd, n_tok, stream, kSiteShexpDn);
+    } else {
+        own::swiglu_quantize_act(sh_gate, sh_up, q8_sh, expert_ff, n_tok, stream);
+        mat_apply(mat_staged(cur_im.mc, sh_gate, q8_sh, expert_ff, n_tok, stream), w.down_shexp_type,
+                  w.down_shexp, shexp_out, expert_ff, n_embd, n_tok, stream, kSiteShexpDn);
+    }
+    const auto e = cudaGetLastError();
+    if (e != cudaSuccess) throw std::runtime_error(std::string("latent_moe_prepare: ") + cudaGetErrorString(e));
+}
+
+void latent_moe_finish(const float* latent_in, const float* shexp_in, const LatentMoeWeights& w,
+                       int n_embd, int expert_dim, int n_tok, float rms_eps, float* out,
+                       void* scratch, void* stream, MatCtx* mc) {
+    const MatIn lat = mat_stage(mc, latent_in, scratch, expert_dim, n_tok, stream, kSiteRoutedUp);
+    mat_apply(lat, w.routed_up_type, w.routed_up, out, expert_dim, n_embd, n_tok, stream, kSiteRoutedUp);
+    launch_pdl(add_inplace_k, grid_for((long long) n_embd * n_tok), kBlock, 0,
+               static_cast<cudaStream_t>(stream), out, shexp_in, (long long) n_embd * n_tok);
+    own::rms_norm_weighted_wide(out, w.post_norm, n_tok, n_embd, rms_eps, stream);
+    const auto e = cudaGetLastError();
+    if (e != cudaSuccess) throw std::runtime_error(std::string("latent_moe_finish: ") + cudaGetErrorString(e));
+}
+
 }  // namespace strata::hy4_flash

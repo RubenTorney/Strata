@@ -606,7 +606,8 @@ bool indexer_cache_init(IndexerCache& c, const std::vector<int32_t>& block_has_i
     // Allocated and ZEROED before anything captures, like the epoch arena in patch 03: a counter a graph
     // reads has to exist and be sane at capture time, not just at replay time.
     if (cudaMalloc(&c.counters, 2 * sizeof(int32_t)) != cudaSuccess ||
-        cudaMemset(c.counters, 0, 2 * sizeof(int32_t)) != cudaSuccess) {
+        cudaMemset(c.counters, 0, 2 * sizeof(int32_t)) != cudaSuccess ||
+        cudaStreamSynchronize(0) != cudaSuccess) {
         cudaGetLastError();
         err = "indexer_cache_init: no room for the device pool counters";
         return false;
@@ -663,7 +664,8 @@ bool indexer_cache_rewind(IndexerCache& c, int pos) {
     // Rewind device counters with the host mirror.
     if (c.counters != nullptr) {
         const int32_t pair[2] = {(int32_t) c.carry, (int32_t) c.n_pool};
-        if (cudaMemcpy(c.counters, pair, sizeof pair, cudaMemcpyHostToDevice) != cudaSuccess) {
+        if (cudaMemcpy(c.counters, pair, sizeof pair, cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaStreamSynchronize(0) != cudaSuccess) {
             cudaGetLastError();
             return false;
         }

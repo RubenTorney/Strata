@@ -86,6 +86,7 @@ bool kv_cache_init(KvCache& c, int n_blocks, int kv_lora, int n_rot, int max_tok
         cudaMemset(c.kv_cmpr[(std::size_t) b], 0, lat);
         cudaMemset(c.k_pe[(std::size_t) b], 0, pe);
     }
+    cudaStreamSynchronize(0);
     // The launcher looks for this string in the binary to know the build has the Q8_0 cache.
     if (c.q8) std::fprintf(stderr, "HY4_FLASH_KV_Q8 enabled: %d blocks x %d positions\n", n_blocks, max_tokens);
     return true;

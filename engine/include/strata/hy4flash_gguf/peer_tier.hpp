@@ -138,6 +138,39 @@ public:
     bool attn_wo_prefill(int block, float* kqv_d0, const float* pan_d0, int n_tok, float rms_eps,
                          float* attn_out_d0, void* o_sc_d0, MatCtx* mc, void* stream0) const;
 
+    /// Host adapter for zero-copy pinned DMA + fast mmap/pread streaming & restore on GPU 1.
+    struct BorrowedHostSource {
+        std::function<const void*(uint64_t off, std::size_t bytes)> map_at;
+        std::function<bool(const void* ptr, std::size_t bytes)> is_pinned;
+        std::function<int(void* dst, const void* src, std::size_t bytes, void* stream)> copy_pinned_async;
+        PeerReadFn pread_at;
+    };
+
+    /// Wave 10: Superchunk-wide (e.g. 4096-tok) 0-ULP bit-exact MoE prefill on dedicated moe_prefill_stream.
+    bool prefill_moe_begin(int block, const float* routed_in_d0, const int32_t* ids_d0,
+                           const float* rw_d0, int n_tok, void* stream0) const;
+    bool prefill_moe_end(float* latent_d0, int n_tok, void* stream0) const;
+    bool can_overlap_moe_attn() const noexcept;
+
+    /// Wave 10 Stage 10B+10C: Borrow last resident layer (e.g. L17) for single-pass 4096-tok MMQ scratch
+    /// and stream L17..L40 through the preceding two resident layer slots (e.g. L15, L16) on GPU 1.
+    bool begin_prefill_borrow(int super_tok);
+    bool has_borrowed_scratch() const noexcept;
+    bool has_borrowed_dirty() const noexcept;
+    bool is_stream_slot_dirty(int slot_idx) const noexcept;
+    int borrowed_scratch_block() const noexcept;
+    int borrowed_stream_slot_block(int slot_idx) const noexcept;
+    bool can_stream_borrowed_layer(int slot_idx, std::size_t total_bytes) const noexcept;
+    bool prefetch_borrowed_layer(int slot_idx, int block,
+                                 uint64_t gate_off, std::size_t gate_per, int gate_type,
+                                 uint64_t up_off, std::size_t up_per, int up_type,
+                                 uint64_t down_off, std::size_t down_per, int down_type,
+                                 const BorrowedHostSource& src);
+    bool prefill_moe_borrowed_begin(int slot_idx, const float* routed_in_d0, const int32_t* ids_d0,
+                                    const float* rw_d0, int n_tok, void* stream0) const;
+    bool restore_borrowed_layers_async(const BorrowedHostSource& src);
+    bool wait_restore_borrowed_layers();
+
     void report_stats() const;
     void shutdown();
 

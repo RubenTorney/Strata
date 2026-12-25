@@ -250,6 +250,18 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
                 float* out, void* scratch, void* stream, LatentMoeTrace* trace = nullptr,
                 const MatIn& cur_in = {});
 
+/// 0-ULP split of latent_moe for superchunk-wide batched MoE prefill:
+/// prepare computes router (ids, rw), routed_down (routed_in), and shared_expert (shexp).
+void latent_moe_prepare(const float* cur, const LatentMoeWeights& w, int n_embd, int expert_dim,
+                        int expert_ff, int n_expert, int k, int n_tok, float routed_scale,
+                        float* routed_in_out, int32_t* ids_out, float* rw_out, float* shexp_out,
+                        void* scratch, void* stream, const MatIn& cur_in = {});
+
+/// finish computes routed_up(latent_in) + shexp_in -> post_norm into out.
+void latent_moe_finish(const float* latent_in, const float* shexp_in, const LatentMoeWeights& w,
+                       int n_embd, int expert_dim, int n_tok, float rms_eps, float* out,
+                       void* scratch, void* stream, MatCtx* mc = nullptr);
+
 /// Look up each token embedding and initialize the hyper-connection residual streams.
 std::size_t embed_tokens_scratch_bytes(int n_embd, int n_tok);
 

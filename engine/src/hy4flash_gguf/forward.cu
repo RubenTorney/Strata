@@ -137,6 +137,7 @@ struct Buf {
         if (p == nullptr) return;
         if (!g_poison) {
             cudaMemset(p, 0, bytes);
+            cudaStreamSynchronize(0);
             return;
         }
         // 0x7fc00000 is a quiet NaN as float32; written byte-wise so it covers any element type.
@@ -152,6 +153,7 @@ struct Buf {
             cudaMemcpy(static_cast<char*>(p) + at, pat.data(), n, cudaMemcpyHostToDevice);
             at += n;
         }
+        cudaStreamSynchronize(0);
     }
     ~Buf() { reset(); }
     Buf(const Buf&) = delete;
@@ -202,6 +204,7 @@ struct LayerMajorCall {
     std::size_t prefetched_per[3] = {0, 0, 0};
     std::size_t prefetched_h2d = 0;
     std::size_t prefetched_d2d = 0;
+    cudaStream_t compute_stream = nullptr;
     cudaStream_t copy_stream = nullptr;
     cudaEvent_t ready_ev[2] = {nullptr, nullptr};
     cudaEvent_t slot_done_ev[2] = {nullptr, nullptr};
@@ -225,12 +228,54 @@ struct LayerMajorCall {
         return true;
     }
 
+    enum class MoePhase { Full, Prepare };
+    MoePhase moe_phase = MoePhase::Full;
+    bool skip_dead_ffn = false;
+    struct MoeBufSet {
+        Buf routed_in;  // [cap_tok, expert_dim] F32
+        Buf ids;        // [cap_tok, top_k] int32
+        Buf rw;         // [cap_tok, top_k] F32
+        Buf post;       // [cap_tok, hc] F32
+        Buf shexp;      // [cap_tok, n_embd] F32
+        Buf latent;     // [cap_tok, expert_dim] F32
+    };
+    MoeBufSet moe_buf[2];
+    int moe_cap_tok = 0;
+    int moe_buf_count = 0;
+    int moe_active_buf = 0;
+    std::size_t moe_local_off = 0;
+
+    bool ensure_moe_buffers(int cap_tok, int n_embd, int expert_dim, int top_k, int hc, int n_sets = 1) {
+        if (moe_cap_tok >= cap_tok && moe_buf_count >= n_sets) return true;
+        for (int s = 0; s < n_sets; ++s) {
+            if (s < moe_buf_count && moe_cap_tok >= cap_tok) continue;
+            auto& b = moe_buf[s];
+            b.routed_in = Buf((std::size_t)cap_tok * (std::size_t)expert_dim * sizeof(float));
+            b.ids       = Buf((std::size_t)cap_tok * (std::size_t)top_k * sizeof(int32_t));
+            b.rw        = Buf((std::size_t)cap_tok * (std::size_t)top_k * sizeof(float));
+            b.post      = Buf((std::size_t)cap_tok * (std::size_t)hc * sizeof(float));
+            b.shexp     = Buf((std::size_t)cap_tok * (std::size_t)n_embd * sizeof(float));
+            b.latent    = Buf((std::size_t)cap_tok * (std::size_t)expert_dim * sizeof(float));
+            if (!b.routed_in.p || !b.ids.p || !b.rw.p || !b.post.p || !b.shexp.p || !b.latent.p) {
+                cudaGetLastError();
+                for (int k = 0; k < 2; ++k) moe_buf[k] = MoeBufSet{};
+                moe_cap_tok = 0;
+                moe_buf_count = 0;
+                return false;
+            }
+        }
+        moe_cap_tok = std::max(moe_cap_tok, cap_tok);
+        moe_buf_count = std::max(moe_buf_count, n_sets);
+        return true;
+    }
+
     void join_prefetch() {
         if (prefetch_thread.joinable()) prefetch_thread.join();
     }
 
     ~LayerMajorCall() {
         join_prefetch();
+        if (compute_stream) { cudaStreamSynchronize(compute_stream); cudaStreamDestroy(compute_stream); compute_stream = nullptr; }
         if (copy_stream) cudaStreamSynchronize(copy_stream);
         for (int i = 0; i < 2; ++i) {
             if (ready_ev[i]) { cudaEventDestroy(ready_ev[i]); ready_ev[i] = nullptr; }
@@ -525,9 +570,18 @@ public:
     bool is_pinned_ptr(const void* src, std::size_t bytes) const {
         if (registered_expert_ranges_.empty() || !src || !bytes) return false;
         const auto addr = reinterpret_cast<uintptr_t>(src);
-        const auto it = std::upper_bound(registered_expert_ranges_.begin(), registered_expert_ranges_.end(),
+        const auto end = addr + bytes;
+        if (end < addr) return false;
+        auto it = std::upper_bound(registered_expert_ranges_.begin(), registered_expert_ranges_.end(),
             addr, [](uintptr_t p, const auto& range) { return p < range.second; });
-        return it != registered_expert_ranges_.end() && addr >= it->first && addr + bytes <= it->second;
+        if (it == registered_expert_ranges_.end() || addr < it->first) return false;
+        uintptr_t covered = it->second;
+        while (covered < end) {
+            ++it;
+            if (it == registered_expert_ranges_.end() || it->first > covered) return false;
+            covered = std::max(covered, it->second);
+        }
+        return true;
     }
 
     // CUDA validates the source extent against one registration per copy.
@@ -2615,32 +2669,55 @@ if(cudaStreamCreateWithPriority(&copy,cudaStreamNonBlocking,hi_p)!=cudaSuccess)r
         if (bank.dev == nullptr || pool_i < 0 || n_expert <= 0) return false;
         TierPool& q = pools[pool_i];
         const int permanent = q.n - q.overflow;
+        if (q.next_free >= permanent) return false;
+        const bool same_stride = (bank.stride_r[0] == q.stride_r[0] &&
+                                  bank.stride_r[1] == q.stride_r[1] &&
+                                  bank.stride_r[2] == q.stride_r[2]);
         bool any = false;
-        for (std::size_t i = 0; i < want.size(); ++i) {
-            const int e = want[i];
-            if (e < 0 || e >= n_expert) continue;
-            const std::size_t key = (std::size_t) block_id * (std::size_t) n_expert + (std::size_t) e;
-            if (key >= slot_of.size() || slot_of[key] >= 0) continue;   // already resident
-            if (q.next_free >= permanent) break;                        // pool full: leave it to decode
-            const int slot = q.next_free++;
-            for (int r = 0; r < 3; ++r) {
-                const char* src = static_cast<const char*>(bank.dev) + bank.plane[r] +
-                                  (std::size_t) i * bank.stride_r[r];
-                char* dst = static_cast<char*>(tier.p) + q.plane[r] + (std::size_t) slot * q.stride_r[r];
-                if (cudaMemcpyAsync(dst, src, q.stride_r[r], cudaMemcpyDeviceToDevice, copy_on) !=
-                    cudaSuccess) {
-                    cudaGetLastError();
-                    --q.next_free;        // the slot was never written; do not claim it
-                    return any;
+        for (std::size_t i = 0; i < want.size();) {
+            const int e0 = want[i];
+            if (e0 < 0 || e0 >= n_expert) { ++i; continue; }
+            const std::size_t key0 = (std::size_t) block_id * (std::size_t) n_expert + (std::size_t) e0;
+            if (key0 >= slot_of.size() || slot_of[key0] >= 0) { ++i; continue; }
+            if (q.next_free >= permanent) break;
+            const int slot0 = q.next_free;
+            std::size_t run = 1;
+            if (same_stride) {
+                while (i + run < want.size() && slot0 + (int) run < permanent) {
+                    const int en = want[i + run];
+                    if (en < 0 || en >= n_expert) break;
+                    const std::size_t kn = (std::size_t) block_id * (std::size_t) n_expert + (std::size_t) en;
+                    if (kn >= slot_of.size() || slot_of[kn] >= 0) break;
+                    ++run;
                 }
             }
-            slot_of[key] = slot;
-            key_of[(std::size_t) (q.g0 + slot)] = (int32_t) key;
-            used[(std::size_t) (q.g0 + slot)] = 1;
-            async_map_dirty = true;       // the device copy of slot_of is now stale
-            pring.tier_slot_dirty = true; // and so is the row the resident pass reads
+            bool copy_ok = true;
+            for (int r = 0; r < 3; ++r) {
+                const char* src = static_cast<const char*>(bank.dev) + bank.plane[r] +
+                                  i * bank.stride_r[r];
+                char* dst = static_cast<char*>(tier.p) + q.plane[r] + (std::size_t) slot0 * q.stride_r[r];
+                if (cudaMemcpyAsync(dst, src, run * q.stride_r[r], cudaMemcpyDeviceToDevice, copy_on) !=
+                    cudaSuccess) {
+                    cudaGetLastError();
+                    copy_ok = false;
+                    break;
+                }
+            }
+            if (!copy_ok) return any;
+            for (std::size_t j = 0; j < run; ++j) {
+                const int ej = want[i + j];
+                const std::size_t kj = (std::size_t) block_id * (std::size_t) n_expert + (std::size_t) ej;
+                const int slot = slot0 + (int) j;
+                slot_of[kj] = slot;
+                key_of[(std::size_t) (q.g0 + slot)] = (int32_t) kj;
+                used[(std::size_t) (q.g0 + slot)] = 1;
+            }
+            q.next_free = slot0 + (int) run;
+            async_map_dirty = true;
+            pring.tier_slot_dirty = true;
             any = true;
-            ++prefill_admitted;
+            prefill_admitted += (long) run;
+            i += run;
         }
         return any;
     }
@@ -3089,6 +3166,7 @@ struct Scratch {
     uint64_t generation = 0;   // changes whenever an address can change
     bool borrowed_layout = false;
     std::size_t borrowed_used[kCount] = {};
+    cudaStream_t active_stream = nullptr;
     void clear() {
         for (int i=0;i<kCount;++i) { buf[i].reset(); cap[i]=0; borrowed_used[i]=0; }
         borrowed_layout=false; ++generation;
@@ -3111,7 +3189,12 @@ struct Scratch {
         if(borrowed_layout && bytes<=cap[slot] && bytes>borrowed_used[slot]){
             // Ordinary growth allocates a zeroed Buf. A preplanned maximum capacity must not skip
             // that initialization when a later layer first requests a larger logical shape.
-            if(cudaMemset(buf[slot].p,0,bytes)!=cudaSuccess)throw std::runtime_error("prefill loan: scratch initialization failed");
+            // Must run on active_stream: cudaStreamNonBlocking does not synchronize with stream 0.
+            const cudaError_t mrc = active_stream
+                ? cudaMemsetAsync(buf[slot].p, 0, bytes, active_stream)
+                : cudaMemset(buf[slot].p, 0, bytes);
+            if(mrc!=cudaSuccess || (!active_stream && cudaStreamSynchronize(0)!=cudaSuccess))
+                throw std::runtime_error("prefill loan: scratch initialization failed");
             borrowed_used[slot]=bytes;
         }
         // Re-made when it is too small, and also when poisoning is on - or the NaN diagnostic would only
@@ -3445,6 +3528,23 @@ int prefill_chunk_max() {
 }
 
 
+PeerExpertTier::BorrowedHostSource make_peer_host_source(Gguf* gg_ptr) {
+    PeerExpertTier::BorrowedHostSource src{};
+    src.map_at = [gg_ptr](uint64_t off, std::size_t bytes) -> const void* {
+        return gg_ptr->at(off, bytes);
+    };
+    src.is_pinned = [gg_ptr](const void* ptr, std::size_t bytes) -> bool {
+        return gg_ptr->is_pinned_ptr(ptr, bytes);
+    };
+    src.copy_pinned_async = [gg_ptr](void* dst, const void* ptr, std::size_t bytes, void* st) -> int {
+        return gg_ptr->copy_expert_async(dst, ptr, bytes, static_cast<cudaStream_t>(st)) == cudaSuccess ? 0 : -1;
+    };
+    src.pread_at = [gg_ptr](uint64_t off, void* dst, std::size_t bytes) -> bool {
+        return gg_ptr->pread_at(off, dst, bytes);
+    };
+    return src;
+}
+
 bool prefill_phase_transition(DenseResidency* res,const Geometry& g,const ForwardOptions& opt,
                               bool phase,int nt,cudaStream_t stream,std::string& err){
     if(!res||!res->work||!res->file){err="prefill borrow: no initialized residency";return false;}
@@ -3567,6 +3667,12 @@ bool prefill_phase_transition(DenseResidency* res,const Geometry& g,const Forwar
             // Kept slot numbers do not change. Move the retained prefixes between planar layouts,
             // using a bounded temporary because cudaMemcpy does not permit overlapping ranges.
             auto& es=wk.slices;std::size_t restored=0,moved=0;int count=0,kept=0;
+            if (!phase && wk.peer && wk.peer->has_borrowed_dirty()) {
+                if (!wk.peer->restore_borrowed_layers_async(make_peer_host_source(&gg))) {
+                    err = "prefill borrow: peer borrowed layer async restore failed";
+                    return false;
+                }
+            }
             const auto relayout_start=std::chrono::steady_clock::now();
             if(!old_pools.empty() && !es.pools_full){
                 struct Move {std::size_t from,to,bytes;};std::vector<Move> moves;
@@ -3656,6 +3762,12 @@ bool prefill_phase_transition(DenseResidency* res,const Geometry& g,const Forwar
                     }
                 }
                 if(cudaStreamSynchronize(es.copy)!=cudaSuccess){err="prefill borrow: restore DMA failed";return false;}
+            }
+            if (!phase && wk.peer && wk.peer->has_borrowed_dirty()) {
+                if (!wk.peer->wait_restore_borrowed_layers()) {
+                    err = "prefill borrow: peer borrowed layer restore failed";
+                    return false;
+                }
             }
             const auto refill_end=std::chrono::steady_clock::now();
 
@@ -4085,7 +4197,447 @@ bool prepare_experts(const std::string& path, const Geometry& g, const ForwardOp
     err = e.what(); return false;
 }
 
-static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g, const std::string& pack_dir,
+static // Wave 10 Stage 10B: Superchunk-wide (e.g. 4096-tok) 0-ULP bit-exact MoE helpers.
+bool lm_carve_gpu0_mmq_scratch(Scratch& sc_pool, void*& out_ptr, std::size_t& out_bytes) {
+    out_ptr = nullptr;
+    out_bytes = 0;
+    if (!sc_pool.borrowed_layout) return false;
+    char* base = nullptr;
+    char* end = nullptr;
+    for (int s = Scratch::kProjSc; s < Scratch::kCount; ++s) {
+        if (!sc_pool.buf[s].p || sc_pool.cap[s] == 0) continue;
+        char* sp = static_cast<char*>(sc_pool.buf[s].p);
+        const std::size_t aligned = (sc_pool.cap[s] + 255) & ~std::size_t(255);
+        char* se = sp + aligned;
+        if (!base || sp < base) base = sp;
+        if (!end || se > end) end = se;
+    }
+    if (!base || !end || end <= base) return false;
+    // Verify carved span lies strictly after all persistent/Pass-3 scratch slots (< kProjSc).
+    for (int s = 0; s < Scratch::kProjSc; ++s) {
+        if (!sc_pool.buf[s].p || sc_pool.cap[s] == 0) continue;
+        char* se = static_cast<char*>(sc_pool.buf[s].p) + ((sc_pool.cap[s] + 255) & ~std::size_t(255));
+        if (se > base) return false;
+    }
+    out_ptr = base;
+    out_bytes = static_cast<std::size_t>(end - base);
+    return true;
+}
+
+void lm_start_prefetch(LayerMajorCall& lm, Gguf& gg, DenseResidency::Work& wk,
+                       int n_blocks, int n_expert, int next_il, int target_slot) {
+    auto& slices = wk.slices;
+    if (lm.stream_experts || slices.complete) return;
+    if (lm.prefetched_layer == next_il) return;
+    if (next_il < 0 || next_il >= n_blocks) return;
+    if (wk.peer && wk.peer->has_block(next_il)) return;
+    if (!wk.borrowed_layer || wk.borrowed_layer_slot_bytes == 0 ||
+        wk.borrowed_layer_bytes < 2 * wk.borrowed_layer_slot_bytes) return;
+    if (slices.exclusive && !slices.pinned_ram) return;
+    if (next_il >= (int)slices.pool_of.size() || slices.pool_of[(std::size_t)next_il] < 0) return;
+    const TensorInfo* nts[3] = {
+        gg.info(blk(next_il) + "ffn_gate_exps.weight"),
+        gg.info(blk(next_il) + "ffn_up_exps.weight"),
+        gg.info(blk(next_il) + "ffn_down_exps.weight")
+    };
+    if (!nts[0] || !nts[1] || !nts[2]) return;
+    std::size_t nper[3], noff[3], nbytes = 0;
+    for (int r = 0; r < 3; ++r) {
+        nper[r] = tensor_payload_bytes(*nts[r]) / n_expert;
+        noff[r] = nbytes;
+        nbytes += nper[r] * n_expert;
+    }
+    if (nbytes > wk.borrowed_layer_slot_bytes) return;
+    if (!lm.ensure_prefetch_hw()) return;
+
+    struct CopyOp { const void* src; void* dst; std::size_t bytes; bool d2d; bool pinned_src; };
+    std::vector<CopyOp> ops;
+    ops.reserve(64);
+    void* slot_base = static_cast<char*>(wk.borrowed_layer) + (std::size_t)target_slot * wk.borrowed_layer_slot_bytes;
+    const auto& npool = slices.pools[(std::size_t)slices.pool_of[(std::size_t)next_il]];
+    std::size_t ph2d = 0, pd2d = 0;
+    for (int r = 0; r < 3; ++r) {
+        for (int e = 0; e < n_expert;) {
+            const int slot = slices.slot_of[(std::size_t)next_il * n_expert + e];
+            int run = 1;
+            while (e + run < n_expert) {
+                const int next = slices.slot_of[(std::size_t)next_il * n_expert + e + run];
+                if (slot < 0 ? next >= 0 : (next != slot + run || npool.stride_r[r] != nper[r])) break;
+                ++run;
+            }
+            if (slices.exclusive && slot < 0) {
+                auto* dst = static_cast<char*>(slot_base) + noff[r] + (std::size_t)e * nper[r];
+                for (int j = e; j < e + run; ++j) {
+                    const void* rsrc = slices.ram_plane(next_il * n_expert + j, r);
+                    if (!rsrc) return;
+                    ops.push_back({rsrc, dst, nper[r], false, true});
+                    dst += nper[r];
+                }
+                ph2d += (std::size_t)run * nper[r];
+                e += run;
+                continue;
+            }
+            const std::size_t b = (std::size_t)run * nper[r];
+            const void* src = slot >= 0
+                ? static_cast<const char*>(slices.tier.p) + npool.plane[r] + (std::size_t)slot * npool.stride_r[r]
+                : gg.at(gg.data_start() + nts[r]->offset + (std::size_t)e * nper[r], b);
+            if (!src) return;
+            void* dst = static_cast<char*>(slot_base) + noff[r] + (std::size_t)e * nper[r];
+            ops.push_back({src, dst, b, slot >= 0, slot < 0 && gg.is_pinned_ptr(src, b)});
+            (slot >= 0 ? pd2d : ph2d) += b;
+            e += run;
+        }
+    }
+    lm.join_prefetch();
+    lm.prefetched_layer = next_il;
+    lm.prefetched_slot = target_slot;
+    lm.prefetch_ok = true;
+    lm.prefetch_err.clear();
+    for (int r = 0; r < 3; ++r) { lm.prefetched_off[r] = noff[r]; lm.prefetched_per[r] = nper[r]; }
+    lm.prefetched_h2d = ph2d;
+    lm.prefetched_d2d = pd2d;
+    auto* copy_pool = slices.pool.get();
+    const int dev_id = lm.dev;
+    const bool wait_slot = lm.slot_done_rec[target_slot];
+    const Gguf* gg_ptr = &gg;
+    lm.prefetch_thread = std::thread([&lm, ops = std::move(ops), target_slot, copy_pool, dev_id, wait_slot, gg_ptr]() {
+        cudaSetDevice(dev_id);
+        if (wait_slot && cudaStreamWaitEvent(lm.copy_stream, lm.slot_done_ev[target_slot], 0) != cudaSuccess) {
+            lm.prefetch_ok = false; lm.prefetch_err = "layer-major prefetch: slot wait failed"; return;
+        }
+        int bi = 0;
+        bool in_fl[2] = {false, false};
+        for (const auto& op : ops) {
+            if (op.d2d) {
+                if (cudaMemcpyAsync(op.dst, op.src, op.bytes, cudaMemcpyDeviceToDevice, lm.copy_stream) != cudaSuccess) {
+                    lm.prefetch_ok = false; lm.prefetch_err = "layer-major prefetch: D2D failed"; return;
+                }
+            } else if (op.pinned_src || op.bytes < (1u << 20)) {
+                const auto rc = op.pinned_src
+                    ? gg_ptr->copy_expert_async(op.dst, op.src, op.bytes, lm.copy_stream)
+                    : cudaMemcpyAsync(op.dst, op.src, op.bytes, cudaMemcpyHostToDevice, lm.copy_stream);
+                if (rc != cudaSuccess) {
+                    lm.prefetch_ok = false; lm.prefetch_err = "layer-major prefetch: H2D failed"; return;
+                }
+            } else {
+                const auto* sb = static_cast<const char*>(op.src);
+                auto* db = static_cast<char*>(op.dst);
+                for (std::size_t pos = 0; pos < op.bytes; pos += LayerMajorCall::kPinChunk) {
+                    const std::size_t take_b = std::min<std::size_t>(LayerMajorCall::kPinChunk, op.bytes - pos);
+                    if (in_fl[bi] && cudaEventSynchronize(lm.pin_ev[bi]) != cudaSuccess) {
+                        lm.prefetch_ok = false; lm.prefetch_err = "layer-major prefetch: pin sync failed"; return;
+                    }
+                    if (copy_pool && take_b >= (2u << 20)) {
+                        constexpr int kParts = 8;
+                        copy_pool->run(kParts, [&](int part) {
+                            const std::size_t lo = take_b * (std::size_t)part / kParts;
+                            const std::size_t hi = take_b * (std::size_t)(part + 1) / kParts;
+                            if (hi > lo) std::memcpy(static_cast<char*>(lm.pin_buf[bi]) + lo, sb + pos + lo, hi - lo);
+                        });
+                    } else {
+                        std::memcpy(lm.pin_buf[bi], sb + pos, take_b);
+                    }
+                    if (cudaMemcpyAsync(db + pos, lm.pin_buf[bi], take_b, cudaMemcpyHostToDevice, lm.copy_stream) != cudaSuccess ||
+                        cudaEventRecord(lm.pin_ev[bi], lm.copy_stream) != cudaSuccess) {
+                        lm.prefetch_ok = false; lm.prefetch_err = "layer-major prefetch: ring H2D failed"; return;
+                    }
+                    in_fl[bi] = true;
+                    bi ^= 1;
+                }
+            }
+        }
+        if (cudaEventRecord(lm.ready_ev[target_slot], lm.copy_stream) != cudaSuccess) {
+            lm.prefetch_ok = false; lm.prefetch_err = "layer-major prefetch: ready event failed"; return;
+        }
+        for (int i = 0; i < 2; ++i) {
+            if (in_fl[i] && cudaEventSynchronize(lm.pin_ev[i]) != cudaSuccess) {
+                lm.prefetch_ok = false; lm.prefetch_err = "layer-major prefetch: pin drain failed"; return;
+            }
+        }
+    });
+}
+
+bool lm_load_layer_weights(LayerMajorCall& lm, Gguf& gg, DenseResidency::Work& wk,
+                           int il, int n_blocks, int n_expert, int expert_dim, int expert_ff,
+                           cudaStream_t stream, std::string& err, bool kick_next_prefetch = true) {
+    auto& slices = wk.slices;
+    if (lm.stream_experts || slices.complete) return false;
+    if (!slices.open_block(gg, blk(il), il, expert_dim, expert_ff, stream)) {
+        err = "layer-major: cannot open block " + std::to_string(il) + " expert tensors";
+        return false;
+    }
+    if (lm.loaded == il) return true;
+    const TensorInfo* ti_ge = gg.info(blk(il) + "ffn_gate_exps.weight");
+    const TensorInfo* ti_ue = gg.info(blk(il) + "ffn_up_exps.weight");
+    const TensorInfo* ti_de = gg.info(blk(il) + "ffn_down_exps.weight");
+    if (!ti_ge || !ti_ue || !ti_de) {
+        err = "layer-major: block " + std::to_string(il) + " expert tensors missing";
+        return false;
+    }
+    if (!wk.borrowed_layer) {
+        const std::size_t total_b = tensor_payload_bytes(*ti_ge) + tensor_payload_bytes(*ti_ue)
+                                  + tensor_payload_bytes(*ti_de);
+        if (lm.weight_capacity < total_b) {
+            lm.weights.reset();
+            const auto status = cudaMalloc(&lm.weights.p, total_b);
+            if (status == cudaErrorMemoryAllocation) {
+                cudaGetLastError();
+                lm.stream_experts = true;
+                lm.weight_capacity = 0;
+                return false;
+            } else if (status != cudaSuccess) {
+                err = std::string("layer-major: expert allocation failed: ") + cudaGetErrorString(status);
+                return false;
+            } else {
+                lm.weight_capacity = total_b;
+            }
+        }
+    }
+    std::size_t per[3], off[3], bytes = 0;
+    bool used_prefetch = false;
+    if (lm.prefetched_layer == il && wk.borrowed_layer && wk.borrowed_layer_slot_bytes > 0) {
+        lm.join_prefetch();
+        if (!lm.prefetch_ok) { err = lm.prefetch_err; return false; }
+        if (cudaStreamWaitEvent(stream, lm.ready_ev[lm.prefetched_slot], 0) != cudaSuccess) {
+            err = "layer-major: wait prefetch event failed"; return false;
+        }
+        lm.active_slot = lm.prefetched_slot;
+        lm.prefetched_layer = -1;
+        void* slot_base = static_cast<char*>(wk.borrowed_layer) + (std::size_t)lm.active_slot * wk.borrowed_layer_slot_bytes;
+        lm.weights = Buf::borrowed(slot_base);
+        lm.weight_capacity = wk.borrowed_layer_slot_bytes;
+        for (int r = 0; r < 3; ++r) { off[r] = lm.prefetched_off[r]; per[r] = lm.prefetched_per[r]; }
+        lm.h2d += lm.prefetched_h2d;
+        lm.d2d += lm.prefetched_d2d;
+        used_prefetch = true;
+    }
+    if (!used_prefetch) {
+        const TensorInfo* ts[3] = {ti_ge, ti_ue, ti_de};
+        for (int r = 0; r < 3; ++r) {
+            per[r] = tensor_payload_bytes(*ts[r]) / n_expert;
+            off[r] = bytes;
+            bytes += per[r] * n_expert;
+        }
+        if (wk.borrowed_layer) {
+            const std::size_t cap = wk.borrowed_layer_slot_bytes ? wk.borrowed_layer_slot_bytes : wk.borrowed_layer_bytes;
+            if (bytes > cap) { err = "layer-major: borrowed layer buffer is too small"; return false; }
+            lm.active_slot = 0;
+            lm.weights = Buf::borrowed(wk.borrowed_layer);
+            lm.weight_capacity = cap;
+        }
+        const auto& pool = slices.pools[slices.pool_i];
+        for (int r = 0; r < 3; ++r) for (int e = 0; e < n_expert;) {
+            const int slot = slices.slot_of[(std::size_t)il * n_expert + e];
+            int run = 1;
+            while (e + run < n_expert) {
+                const int next = slices.slot_of[(std::size_t)il * n_expert + e + run];
+                if (slot < 0 ? next >= 0 : (next != slot + run || pool.stride_r[r] != per[r])) break;
+                ++run;
+            }
+            if (slices.exclusive && slot < 0) {
+                auto* dst = static_cast<char*>(lm.weights.p) + off[r] + std::size_t(e) * per[r];
+                if (slices.pinned_ram) {
+                    for (int j = e; j < e + run; ++j) {
+                        const void* rsrc = slices.ram_plane(il * n_expert + j, r);
+                        if (!rsrc || cudaMemcpyAsync(dst, rsrc, per[r], cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+                            err = "layer-major: pinned resident expert staging failed"; return false;
+                        }
+                        dst += per[r];
+                    }
+                } else {
+                    for (int j = e; j < e + run; ++j) {
+                        const uint64_t from = gg.data_start() + ts[r]->offset + std::size_t(j) * per[r];
+                        if (!slices.read_plane(gg, il * n_expert + j, r, from, slices.exchange, per[r]) ||
+                            cudaMemcpyAsync(dst, slices.exchange, per[r], cudaMemcpyHostToDevice, stream) != cudaSuccess ||
+                            cudaStreamSynchronize(stream) != cudaSuccess) {
+                            err = "layer-major: resident expert staging failed"; return false;
+                        }
+                        dst += per[r];
+                    }
+                }
+                lm.h2d += std::size_t(run) * per[r];
+                e += run;
+                continue;
+            }
+            const void* src = slot >= 0
+                ? static_cast<const char*>(slices.tier.p) + pool.plane[r] + (std::size_t)slot * pool.stride_r[r]
+                : gg.at(gg.data_start() + ts[r]->offset + (std::size_t)e * per[r], (std::size_t)run * per[r]);
+            void* dst = static_cast<char*>(lm.weights.p) + off[r] + (std::size_t)e * per[r];
+            const std::size_t rb = (std::size_t)run * per[r];
+            if (!src) { err = "layer-major: expert staging null src"; return false; }
+            if (slot >= 0) {
+                if (cudaMemcpyAsync(dst, src, rb, cudaMemcpyDeviceToDevice, stream) != cudaSuccess) {
+                    err = "layer-major: expert D2D failed"; return false;
+                }
+            } else if (!gg.is_pinned_ptr(src, rb) && rb >= (1u << 20)) {
+                static struct LmPinRing {
+                    enum : std::size_t { kBuf = 16u << 20 };
+                    void* buf[2] = {nullptr, nullptr};
+                    cudaEvent_t ev[2] = {nullptr, nullptr};
+                    bool init = false;
+                    bool ensure() {
+                        if (init) return buf[0] != nullptr;
+                        init = true;
+                        for (int i = 0; i < 2; ++i) {
+                            if (cudaHostAlloc(&buf[i], kBuf, cudaHostAllocDefault) != cudaSuccess ||
+                                cudaEventCreateWithFlags(&ev[i], cudaEventDisableTiming) != cudaSuccess) {
+                                for (int j = 0; j < 2; ++j) {
+                                    if (buf[j]) { cudaFreeHost(buf[j]); buf[j] = nullptr; }
+                                    if (ev[j]) { cudaEventDestroy(ev[j]); ev[j] = nullptr; }
+                                }
+                                return false;
+                            }
+                        }
+                        return true;
+                    }
+                    ~LmPinRing() {
+                        for (int i = 0; i < 2; ++i) {
+                            if (ev[i]) cudaEventDestroy(ev[i]);
+                            if (buf[i]) cudaFreeHost(buf[i]);
+                        }
+                    }
+                } ring;
+                if (ring.ensure()) {
+                    const auto* sbytes = static_cast<const char*>(src);
+                    auto* dbytes = static_cast<char*>(dst);
+                    int bi = 0;
+                    bool in_fl[2] = {false, false};
+                    for (std::size_t pos = 0; pos < rb; pos += LmPinRing::kBuf) {
+                        const std::size_t take_b = std::min<std::size_t>(LmPinRing::kBuf, rb - pos);
+                        if (in_fl[bi] && cudaEventSynchronize(ring.ev[bi]) != cudaSuccess) {
+                            err = "layer-major: pinned ring sync failed"; return false;
+                        }
+                        if (slices.pool && take_b >= (2u << 20)) {
+                            constexpr int kParts = 8;
+                            slices.pool->run(kParts, [&](int p) {
+                                const std::size_t lo = take_b * (std::size_t)p / kParts;
+                                const std::size_t hi = take_b * (std::size_t)(p + 1) / kParts;
+                                if (hi > lo) std::memcpy(static_cast<char*>(ring.buf[bi]) + lo, sbytes + pos + lo, hi - lo);
+                            });
+                        } else {
+                            std::memcpy(ring.buf[bi], sbytes + pos, take_b);
+                        }
+                        if (cudaMemcpyAsync(dbytes + pos, ring.buf[bi], take_b, cudaMemcpyHostToDevice, stream) != cudaSuccess ||
+                            cudaEventRecord(ring.ev[bi], stream) != cudaSuccess) {
+                            err = "layer-major: pinned ring H2D failed"; return false;
+                        }
+                        in_fl[bi] = true;
+                        bi ^= 1;
+                    }
+                    for (int i = 0; i < 2; ++i)
+                        if (in_fl[i] && cudaEventSynchronize(ring.ev[i]) != cudaSuccess) {
+                            err = "layer-major: pinned ring drain failed"; return false;
+                        }
+                } else if (gg.copy_expert_async(dst, src, rb, stream) != cudaSuccess) {
+                    err = "layer-major: expert staging failed"; return false;
+                }
+            } else if (gg.copy_expert_async(dst, src, rb, stream) != cudaSuccess) {
+                err = "layer-major: expert staging failed"; return false;
+            }
+            (slot >= 0 ? lm.d2d : lm.h2d) += rb;
+            e += run;
+        }
+    }
+    lm.group.gate = static_cast<char*>(lm.weights.p) + off[0]; lm.group.gate_stride = per[0];
+    lm.group.up   = static_cast<char*>(lm.weights.p) + off[1]; lm.group.up_stride   = per[1];
+    lm.group.down = static_cast<char*>(lm.weights.p) + off[2]; lm.group.down_stride = per[2];
+    lm.group.index = nullptr;
+    lm.loaded = il;
+    if (lm.identity_count != n_expert) {
+        lm.identity.reset();
+        lm.identity = Buf((std::size_t)n_expert * 4);
+        std::vector<int32_t> ident(n_expert);
+        for (int e = 0; e < n_expert; ++e) ident[e] = e;
+        if (!lm.identity.p || cudaMemcpyAsync(lm.identity.p, ident.data(), ident.size() * 4, cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+            err = "layer-major: expert identity map failed"; return false;
+        }
+        lm.identity_count = n_expert;
+    }
+    ExpertSlices::PrefillRing bank;
+    bank.dev = lm.weights.p;
+    for (int r = 0; r < 3; ++r) { bank.plane[r] = off[r]; bank.stride_r[r] = per[r]; }
+    std::vector<int32_t> all(n_expert);
+    for (int e = 0; e < n_expert; ++e) all[e] = e;
+    const char* admit = std::getenv("STRATA_HY4_FLASH_PREFILL_ADMIT");
+    if (!admit || std::atoi(admit) != 0) {
+        slices.prefill_ring_admit(bank, il, all, stream);
+        if (wk.borrow_phase == 1)
+            for (int e = 0; e < n_expert; ++e) wk.borrowed_observed[(std::size_t)il * n_expert + e] = 1;
+    }
+    if (kick_next_prefetch) lm_start_prefetch(lm, gg, wk, n_blocks, n_expert, il + 1, lm.active_slot ^ 1);
+    return true;
+}
+
+bool lm_run_super_moe_pass3(LayerMajorCall& lm, Gguf& gg, DenseResidency* res,
+                            const Geometry& g, int il, int buf_idx,
+                            std::size_t b0, std::size_t bN, int chunk,
+                            std::string& err) {
+    auto& wk = *res->work;
+    auto& sc_pool = wk.sc;
+    cudaStream_t stream = lm.compute_stream;
+    cudaStream_t prev_sc = sc_pool.active_stream;
+    sc_pool.active_stream = stream;
+    struct ScRestore { Scratch& sc; cudaStream_t prev; ~ScRestore() { sc.active_stream = prev; } } scr{sc_pool, prev_sc};
+    const int n_embd = g.hidden_dim, hc = g.hc_mult;
+    const std::size_t width = (std::size_t)n_embd * (std::size_t)hc;
+    const float rms_eps = g.rms_norm_eps;
+    DenseResidency::Slot* rs = res->slots[(std::size_t)il];
+    std::size_t* budget = &res->bytes;
+    W ru = take(gg, rs, budget, blk(il) + "ffn_routed_up.weight");
+    W pfn = take(gg, rs, budget, blk(il) + "post_ffw_norm.weight");
+    if (!ru.p || !pfn.p) {
+        err = "super-moe pass3: missing routed_up or post_ffw_norm at block " + std::to_string(il);
+        return false;
+    }
+    const int expert_dim = g.expert_dim > 0 ? g.expert_dim : (int)ru.dim(0);
+    LatentMoeWeights mw{};
+    mw.routed_up = ru.p;
+    mw.routed_up_type = ru.type;
+    mw.post_norm = pfn.as<float>();
+
+    std::int64_t heads = 0;
+    for (const LayerSpec& ls : g.layers) heads = std::max<std::int64_t>(heads, ls.n_heads);
+    const std::int64_t widest = std::max<std::int64_t>({(std::int64_t)n_embd * hc,
+                                                        (std::int64_t)g.q_lora_rank,
+                                                        (std::int64_t)g.v_head_dim * heads,
+                                                        (std::int64_t)g.dense_ff});
+    const std::int64_t welems =
+        std::max<std::int64_t>((std::int64_t)g.dense_ff * n_embd,
+                               (std::int64_t)g.q_lora_rank * g.qk_head_dim * heads);
+
+    auto& mb = lm.moe_buf[buf_idx];
+    for (std::size_t off = 0; off < bN; off += (std::size_t)chunk) {
+        const int n = (int)std::min((std::size_t)chunk, bN - off);
+        MatCtx* mc = nullptr;
+        if (n > gemm_t()) {
+            std::string merr;
+            mc = mat_ctx(n, widest, welems, stream, merr);
+            if (mc) mat_pass_begin(mc);
+        }
+        S ffn_out = sc_pool.get(Scratch::kFfnOut, (std::size_t)n_embd * (std::size_t)n * sizeof(float));
+        S next_st = sc_pool.get(Scratch::kNext, width * (std::size_t)n * sizeof(float));
+        S q8_sc   = sc_pool.get(Scratch::kCurQ8, own::act_size(expert_dim, n));
+        if (!ffn_out.p || !next_st.p || !q8_sc.p) {
+            err = "super-moe pass3: scratch allocation failed";
+            return false;
+        }
+        latent_moe_finish(mb.latent.as<float>() + off * (std::size_t)expert_dim,
+                          mb.shexp.as<float>() + off * (std::size_t)n_embd,
+                          mw, n_embd, expert_dim, n, rms_eps, ffn_out.as<float>(),
+                          q8_sc.p, stream, mc);
+        float* st_ptr = lm.state_storage.as<float>() + (b0 + off) * width;
+        hc_post(ffn_out.as<float>(), st_ptr, mb.post.as<float>() + off * (std::size_t)hc,
+                n_embd, hc, n, next_st.as<float>(), stream);
+        if (cudaMemcpyAsync(st_ptr, next_st.p, width * (std::size_t)n * sizeof(float),
+                            cudaMemcpyDeviceToDevice, stream) != cudaSuccess) {
+            err = "super-moe pass3: state store failed";
+            return false;
+        }
+    }
+    return true;
+}
+
+bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g, const std::string& pack_dir,
                      const std::vector<int32_t>& tokens, std::vector<float>& logits_out, std::string& err,
                      const ForwardOptions& opt) try {
     // A capture is only ever valid after a pass that finished; every early return below leaves it false.
@@ -4112,10 +4664,592 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         if(!lm.state_device && cudaHostAlloc((void**)&host,lm.state_bytes,strata::hy4_flash::own::host_alloc_flags(cudaHostAllocDefault))!=cudaSuccess){
             err="layer-major: host activation buffer allocation failed";return false;}
         struct Scope{float* host;~Scope(){g_layer_major=nullptr;if(host)cudaFreeHost(host);}}scope{host};
+        {
+            int prio_lo = 0, prio_hi = 0;
+            if (cudaDeviceGetStreamPriorityRange(&prio_lo, &prio_hi) != cudaSuccess ||
+                cudaStreamCreateWithPriority(&lm.compute_stream, cudaStreamNonBlocking, prio_hi) != cudaSuccess) {
+                if (cudaStreamCreate(&lm.compute_stream) != cudaSuccess) lm.compute_stream = nullptr;
+            }
+        }
         g_layer_major=&lm;logits_out.clear();
         const auto began=std::chrono::steady_clock::now();
+        static const int super_moe_tok = [] {
+            const char* v = std::getenv("STRATA_HY4_FLASH_PREFILL_SUPER_MOE");
+            if (!v) return 4096;
+            const int n = std::atoi(v);
+            return n > 0 ? std::min(n, 8192) : 0;
+        }();
+        static const bool peer_overlap_on = [] {
+            const char* v = std::getenv("STRATA_HY4_FLASH_PEER_OVERLAP");
+            return !v || std::atoi(v) != 0;
+        }();
+        static const bool peer_stream_on = [] {
+            const char* v = std::getenv("STRATA_HY4_FLASH_PEER_STREAM_MOE");
+            return !v || std::atoi(v) != 0;
+        }();
+        const bool skip_all_final_ffn = (!opt.want_logits && !opt.hidden_out && !opt.hidden_all_rows &&
+                                         !opt.dfly && !opt.on_block && !opt.teacher_state &&
+                                         !opt.on_routing && !opt.picture);
+        bool peer_pipe_attempted = false;
         for(int il=0;il<nb;++il){
+            lm.skip_dead_ffn = false;
+            // Wave 10 Stage 10B+10C: Dual-GPU causal cross-layer pipelining across L1..L40
+            // (GPU 0 Attention+Prepare+Finish overlapped with GPU 1 single-pass 4096-tok MoE + L17..L40 streaming!)
+            if (!peer_pipe_attempted && il == 1 && super_moe_tok > 0 && tokens.size() > (std::size_t)chunk &&
+                (tokens.size() % (std::size_t)chunk) != 1 && lm.state_device && lm.state_storage.p && lm.compute_stream &&
+                opt.dense && opt.dense->work && opt.dense->file &&
+                opt.dense->work->peer && opt.dense->work->peer->active() &&
+                !opt.on_block && !opt.teacher_state && !opt.on_routing && !opt.poison_scratch && !opt.picture) {
+                peer_pipe_attempted = true;
+                auto& wk_p = *opt.dense->work;
+                auto& gg_p = opt.dense->file->gg;
+                auto& peer = *wk_p.peer;
+                int eff_super = std::min<int>(super_moe_tok, (int)tokens.size());
+                if (peer_overlap_on && tokens.size() <= (std::size_t)super_moe_tok) {
+                    const int half = (((int)(tokens.size() / 2) + chunk - 1) / chunk) * chunk;
+                    eff_super = std::max(chunk, std::min(half, super_moe_tok));
+                }
+                const bool borrowed_ok = peer.begin_prefill_borrow(eff_super);
+                const bool can_ov = peer_overlap_on && peer.can_overlap_moe_attn() && (tokens.size() > (std::size_t)eff_super);
+                struct PipeLayer {
+                    int il = -1;
+                    bool is_streamed = false;
+                    int stream_slot = -1;   // 0 or 1 for streamed layers
+                    int stream_ord = -1;    // index into stream_list
+                    int frees_slot = -1;    // 0 for L15, 1 for L16, stream_slot for streamed
+                    uint64_t gate_off = 0, up_off = 0, down_off = 0;
+                    std::size_t gate_per = 0, up_per = 0, down_per = 0;
+                    int gate_type = 0, up_type = 0, down_type = 0;
+                };
+                std::vector<PipeLayer> pipe;
+                std::vector<int> stream_pipe_indices;
+                const bool slot0_clean = !peer.is_stream_slot_dirty(0);
+                const bool slot1_clean = !peer.is_stream_slot_dirty(1);
+                const int scratch_blk = peer.borrowed_scratch_block();
+                const int slot0_blk = peer.borrowed_stream_slot_block(0);
+                const int slot1_blk = peer.borrowed_stream_slot_block(1);
+                const auto align256_fn = [](std::size_t n) { return (n + 255u) & ~std::size_t(255u); };
+                for (int blk_i = il; blk_i < nb - 1; ++blk_i) {
+                    if (g.layers[blk_i].expert_ordinal < 0) break;
+                    const TensorInfo* tge = gg_p.info(blk(blk_i) + "ffn_gate_exps.weight");
+                    const TensorInfo* tue = gg_p.info(blk(blk_i) + "ffn_up_exps.weight");
+                    const TensorInfo* tde = gg_p.info(blk(blk_i) + "ffn_down_exps.weight");
+                    if (!tge || !tue || !tde) break;
+                    if (!moe_mmq_usable((int)tge->type, (int)tue->type, (int)tde->type, g.expert_dim, g.expert_ff, eff_super))
+                        break;
+                    const std::size_t gp = tensor_payload_bytes(*tge) / g.n_experts;
+                    const std::size_t up = tensor_payload_bytes(*tue) / g.n_experts;
+                    const std::size_t dp = tensor_payload_bytes(*tde) / g.n_experts;
+                    PipeLayer pl{};
+                    pl.il = blk_i;
+                    pl.gate_off = gg_p.data_start() + tge->offset;
+                    pl.up_off   = gg_p.data_start() + tue->offset;
+                    pl.down_off = gg_p.data_start() + tde->offset;
+                    pl.gate_per = gp; pl.up_per = up; pl.down_per = dp;
+                    pl.gate_type = (int)tge->type; pl.up_type = (int)tue->type; pl.down_type = (int)tde->type;
+                    const bool is_dirty_slot = (blk_i == slot0_blk && !slot0_clean) || (blk_i == slot1_blk && !slot1_clean);
+                    if (peer.has_block(blk_i) && blk_i != scratch_blk && !is_dirty_slot) {
+                        pl.is_streamed = false;
+                        if (blk_i == slot0_blk) pl.frees_slot = 0;
+                        else if (blk_i == slot1_blk) pl.frees_slot = 1;
+                        pipe.push_back(pl);
+                    } else if (peer_stream_on && borrowed_ok) {
+                        const int sslot = (int)(stream_pipe_indices.size() & 1u);
+                        const std::size_t need_b = align256_fn(gp * g.n_experts) + align256_fn(up * g.n_experts) + align256_fn(dp * g.n_experts);
+                        if (!peer.can_stream_borrowed_layer(sslot, need_b)) break;
+                        pl.is_streamed = true;
+                        pl.stream_slot = sslot;
+                        pl.stream_ord = (int)stream_pipe_indices.size();
+                        pl.frees_slot = sslot;
+                        stream_pipe_indices.push_back((int)pipe.size());
+                        pipe.push_back(pl);
+                    } else {
+                        break;
+                    }
+                }
+                // When stream slots 0/1 stayed dirty from a prior intermediate superchunk, attach their
+                // initial prefetch triggers to the last two clean resident layers (e.g. L13 -> L15, L14 -> L16).
+                if (!stream_pipe_indices.empty()) {
+                    std::size_t res_count = 0;
+                    bool has_f0 = false, has_f1 = false;
+                    while (res_count < pipe.size() && !pipe[res_count].is_streamed) {
+                        if (pipe[res_count].frees_slot == 0) has_f0 = true;
+                        if (pipe[res_count].frees_slot == 1) has_f1 = true;
+                        ++res_count;
+                    }
+                    if (!has_f0 && !has_f1) {
+                        if (res_count >= 2) {
+                            pipe[res_count - 2].frees_slot = 0;
+                            pipe[res_count - 1].frees_slot = 1;
+                        } else {
+                            pipe.clear();
+                        }
+                    } else if (!has_f0) {
+                        if (res_count >= 1 && pipe[res_count - 1].frees_slot < 0) pipe[res_count - 1].frees_slot = 0;
+                        else if (res_count >= 2 && pipe[res_count - 2].frees_slot < 0) pipe[res_count - 2].frees_slot = 0;
+                        else pipe.clear();
+                    } else if (!has_f1) {
+                        if (res_count >= 1 && pipe[res_count - 1].frees_slot < 0) pipe[res_count - 1].frees_slot = 1;
+                        else if (res_count >= 2 && pipe[res_count - 2].frees_slot < 0) pipe[res_count - 2].frees_slot = 1;
+                        else pipe.clear();
+                    }
+                }
+                const int n_buf_sets = can_ov ? 2 : 1;
+                if (!pipe.empty() && lm.ensure_moe_buffers(eff_super, g.hidden_dim, g.expert_dim, g.top_k, g.hc_mult, n_buf_sets)) {
+                    std::vector<std::pair<std::size_t, std::size_t>> halves;
+                    for (std::size_t b0 = 0; b0 < tokens.size(); b0 += (std::size_t)eff_super) {
+                        halves.push_back({b0, std::min((std::size_t)eff_super, tokens.size() - b0)});
+                    }
+                    const auto host_src = make_peer_host_source(&gg_p);
+                    const auto run_pass1 = [&](int target_il, int h_idx, int buf_idx) -> bool {
+                        const std::size_t b0 = halves[h_idx].first;
+                        const std::size_t bN = halves[h_idx].second;
+                        lm.layer = target_il;
+                        lm.moe_phase = LayerMajorCall::MoePhase::Prepare;
+                        lm.moe_active_buf = buf_idx;
+                        for (std::size_t off = 0; off < bN; off += (std::size_t)chunk) {
+                            const std::size_t at = b0 + off;
+                            const std::size_t n = std::min((std::size_t)chunk, bN - off);
+                            std::vector<int32_t> part(tokens.begin() + at, tokens.begin() + at + n);
+                            ForwardOptions co = opt;
+                            co.history = &history;
+                            co.logits_last_only = n > (std::size_t)kGemmT;
+                            const bool final_chunk = (at + n == tokens.size());
+                            co.dfly = final_chunk ? opt.dfly : nullptr;
+                            co.want_logits = false;
+                            co.hidden_out = nullptr;
+                            lm.moe_local_off = off;
+                            lm.state_offset = at * width;
+                            lm.state = nullptr;
+                            opt.cache->len = original + (int)at;
+                            std::vector<float> row;
+                            if (!forward_prefill(gguf_path, g, pack_dir, part, row, err, co)) {
+                                lm.moe_phase = LayerMajorCall::MoePhase::Full;
+            lm.skip_dead_ffn = false;
+                                return false;
+                            }
+                        }
+                        lm.moe_phase = LayerMajorCall::MoePhase::Full;
+                        return true;
+                    };
+                    const auto kick_moe = [&](int p_idx, int h_idx, int buf_idx) -> bool {
+                        const auto& pl = pipe[p_idx];
+                        const auto& mb = lm.moe_buf[buf_idx];
+                        const int bN = (int)halves[h_idx].second;
+                        bool ok = pl.is_streamed
+                            ? peer.prefill_moe_borrowed_begin(pl.stream_slot, mb.routed_in.as<float>(), mb.ids.as<int32_t>(),
+                                                              mb.rw.as<float>(), bN, lm.compute_stream)
+                            : peer.prefill_moe_begin(pl.il, mb.routed_in.as<float>(), mb.ids.as<int32_t>(),
+                                                     mb.rw.as<float>(), bN, lm.compute_stream);
+                        if (!ok) {
+                            err = "peer-pipe: prefill_moe_begin failed at block " + std::to_string(pl.il);
+                            return false;
+                        }
+                        if (h_idx == 0 && pl.is_streamed && wk_p.borrow_phase == 1 && !peer.has_block(pl.il) &&
+                            !wk_p.borrowed_observed.empty()) {
+                            const std::size_t obase = (std::size_t)pl.il * (std::size_t)g.n_experts;
+                            if (obase + (std::size_t)g.n_experts <= wk_p.borrowed_observed.size()) {
+                                std::fill_n(wk_p.borrowed_observed.data() + obase, g.n_experts, uint8_t(1));
+                            }
+                        }
+                        return true;
+                    };
+                    const auto finish_moe = [&](int h_idx, int buf_idx) -> bool {
+                        const int bN = (int)halves[h_idx].second;
+                        if (!peer.prefill_moe_end(lm.moe_buf[buf_idx].latent.as<float>(), bN, lm.compute_stream)) {
+                            err = "peer-pipe: prefill_moe_end failed";
+                            return false;
+                        }
+                        return true;
+                    };
+                    const auto maybe_prefetch_after = [&](int done_p_idx) -> bool {
+                        const auto& dpl = pipe[done_p_idx];
+                        if (dpl.frees_slot < 0) return true;
+                        int next_ord = -1;
+                        if (!dpl.is_streamed) {
+                            // L15 frees slot 0 -> prefetch stream_list[0] (L17); L16 frees slot 1 -> stream_list[1] (L18)
+                            next_ord = dpl.frees_slot;
+                        } else {
+                            next_ord = dpl.stream_ord + 2;
+                        }
+                        if (next_ord < 0 || next_ord >= (int)stream_pipe_indices.size()) return true;
+                        const auto& npl = pipe[stream_pipe_indices[next_ord]];
+                        if (!peer.prefetch_borrowed_layer(npl.stream_slot, npl.il,
+                                                          npl.gate_off, npl.gate_per, npl.gate_type,
+                                                          npl.up_off, npl.up_per, npl.up_type,
+                                                          npl.down_off, npl.down_per, npl.down_type,
+                                                          host_src)) {
+                            err = "peer-pipe: prefetch_borrowed_layer failed for block " + std::to_string(npl.il);
+                            return false;
+                        }
+                        return true;
+                    };
+
+                    const bool is_final_superchunk = (wk_p.borrow_phase != 1 || !skip_all_final_ffn);
+                    const bool want_next_layer_prefetch = (pipe.back().il + 1 < nb) &&
+                        !(pipe.back().il + 1 == nb - 1 && skip_all_final_ffn);
+                    // Wave 10 Polish #2: Background paced pre-warm of empty GPU 0 decode expert slots
+                    // during L1..L40 (untouched during peer pipeline; cuts cold-start decode refill ~520 ms!).
+                    struct PrewarmItem {
+                        int key, pi, slot;
+                        const void* src[3];
+                        void* dst[3];
+                        std::size_t per[3];
+                    };
+                    std::vector<PrewarmItem> prewarm_plan;
+                    static const bool prewarm_on = [] {
+                        const char* v = std::getenv("STRATA_HY4_FLASH_PREFILL_PREWARM");
+                        return !v || std::atoi(v) != 0;
+                    }();
+                    const char* admit_pw_env = std::getenv("STRATA_HY4_FLASH_PREFILL_ADMIT");
+                    const bool admit_pw_on = !admit_pw_env || std::atoi(admit_pw_env) != 0;
+                    auto& es_pw = wk_p.slices;
+                    if (prewarm_on && admit_pw_on && wk_p.borrow_phase == 1 && !es_pw.pools_full &&
+                        !es_pw.exclusive && !es_pw.complete && es_pw.tier.p && !es_pw.slot_of.empty() &&
+                        es_pw.ensure_copy()) {
+                        const char* pw_names[3] = {"ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"};
+                        int free_at[ExpertSlices::kMaxPools] = {};
+                        for (int il_pw = 0; il_pw < nb; ++il_pw) {
+                            if (g.layers[il_pw].expert_ordinal < 0) continue;
+                            const int p_idx = es_pw.pool_of[il_pw];
+                            if (p_idx < 0 || p_idx >= es_pw.n_pools) continue;
+                            auto& q = es_pw.pools[p_idx];
+                            int& slot = free_at[p_idx];
+                            const TensorInfo* ti[3] = {
+                                gg_p.info(blk(il_pw) + pw_names[0]),
+                                gg_p.info(blk(il_pw) + pw_names[1]),
+                                gg_p.info(blk(il_pw) + pw_names[2])
+                            };
+                            if (!ti[0] || !ti[1] || !ti[2]) continue;
+                            const std::size_t per[3] = {
+                                tensor_payload_bytes(*ti[0]) / (std::size_t)g.n_experts,
+                                tensor_payload_bytes(*ti[1]) / (std::size_t)g.n_experts,
+                                tensor_payload_bytes(*ti[2]) / (std::size_t)g.n_experts
+                            };
+                            for (int e = 0; e < g.n_experts; ++e) {
+                                while (slot < q.n - q.overflow && es_pw.key_of[q.g0 + slot] >= 0) ++slot;
+                                if (slot >= q.n - q.overflow) break;
+                                const int key = il_pw * g.n_experts + e;
+                                if (key < 0 || (std::size_t)key >= es_pw.slot_of.size()) continue;
+                                if (es_pw.slot_of[key] >= 0) continue;
+                                if ((std::size_t)key < wk_p.decode_slot_of.size() && wk_p.decode_slot_of[key] >= 0) continue;
+                                PrewarmItem it{};
+                                it.key = key; it.pi = p_idx; it.slot = slot;
+                                bool ok_src = true;
+                                for (int r = 0; r < 3; ++r) {
+                                    it.per[r] = per[r];
+                                    it.src[r] = gg_p.at(gg_p.data_start() + ti[r]->offset + (uint64_t)e * per[r], per[r]);
+                                    it.dst[r] = static_cast<char*>(es_pw.tier.p) + q.plane[r] + (std::size_t)slot * q.stride_r[r];
+                                    if (!it.src[r]) { ok_src = false; break; }
+                                }
+                                if (!ok_src) continue;
+                                prewarm_plan.push_back(it);
+                                ++slot;
+                            }
+                        }
+                    }
+                    std::atomic<bool> prewarm_stop{false};
+                    std::atomic<std::size_t> prewarm_done{0};
+                    cudaEvent_t pw_ev = nullptr;
+                    std::thread prewarm_thread;
+                    if (!prewarm_plan.empty() && cudaEventCreateWithFlags(&pw_ev, cudaEventDisableTiming) == cudaSuccess) {
+                        int primary_dev = 0;
+                        cudaGetDevice(&primary_dev);
+                        const Gguf* gg_ptr = &gg_p;
+                        cudaStream_t pw_stream = es_pw.copy;
+                        prewarm_thread = std::thread([primary_dev, gg_ptr, pw_stream, pw_ev, &prewarm_plan, &prewarm_stop, &prewarm_done]() {
+                            cudaSetDevice(primary_dev);
+                            constexpr std::size_t kBurst = 4;
+                            for (std::size_t i = 0; i < prewarm_plan.size(); ) {
+                                if (prewarm_stop.load(std::memory_order_acquire)) break;
+                                const std::size_t end = std::min(prewarm_plan.size(), i + kBurst);
+                                bool ok = true;
+                                for (std::size_t j = i; j < end; ++j) {
+                                    const auto& it = prewarm_plan[j];
+                                    for (int r = 0; r < 3; ++r) {
+                                        if (gg_ptr->copy_expert_async(it.dst[r], it.src[r], it.per[r], pw_stream) != cudaSuccess) {
+                                            ok = false; break;
+                                        }
+                                    }
+                                    if (!ok) break;
+                                }
+                                if (!ok || cudaEventRecord(pw_ev, pw_stream) != cudaSuccess ||
+                                    cudaEventSynchronize(pw_ev) != cudaSuccess) {
+                                    break;
+                                }
+                                prewarm_done.store(end, std::memory_order_release);
+                                i = end;
+                                if (i < prewarm_plan.size() && !prewarm_stop.load(std::memory_order_acquire)) {
+                                    std::this_thread::sleep_for(std::chrono::microseconds(250));
+                                }
+                            }
+                        });
+                    }
+                    auto finish_prewarm = [&](bool commit) {
+                        prewarm_stop.store(true, std::memory_order_release);
+                        if (prewarm_thread.joinable()) prewarm_thread.join();
+                        if (pw_ev) { cudaEventDestroy(pw_ev); pw_ev = nullptr; }
+                        if (commit) {
+                            const std::size_t n_done = prewarm_done.load(std::memory_order_acquire);
+                            for (std::size_t i = 0; i < n_done; ++i) {
+                                const auto& it = prewarm_plan[i];
+                                auto& q = es_pw.pools[it.pi];
+                                es_pw.slot_of[it.key] = it.slot;
+                                es_pw.key_of[q.g0 + it.slot] = (int32_t)it.key;
+                                es_pw.used[q.g0 + it.slot] = 1;
+                                q.next_free = std::max(q.next_free, it.slot + 1);
+                                ++es_pw.prefill_admitted;
+                            }
+                        }
+                    };
+                    bool pipe_ok = true;
+                    if (can_ov && halves.size() >= 2) {
+                        // Full causal cross-layer pipeline: H0 // H1 within each layer + L(il).H_last // L(il+1).H0!
+                        bool inflight = false;
+                        int inf_p = -1, inf_h = -1, inf_buf = -1;
+                        int next_buf = 0;
+                        pipe_ok = run_pass1(pipe[0].il, 0, next_buf);
+                        for (int pi = 0; pi < (int)pipe.size() && pipe_ok; ++pi) {
+                            const int cur_il = pipe[pi].il;
+                            // Kick next GPU 0 layer (e.g. L41) prefetch early on GPU 0's idle copy_stream (~105 ms head start!).
+                            if (pi + 1 == (int)pipe.size() && want_next_layer_prefetch) {
+                                lm_start_prefetch(lm, gg_p, wk_p, nb, g.n_experts, pipe.back().il + 1, 0);
+                            }
+                            if (inflight) {
+                                pipe_ok = finish_moe(inf_h, inf_buf);
+                                const int prev_p = inf_p, prev_h = inf_h, prev_buf = inf_buf;
+                                if (pipe_ok) pipe_ok = kick_moe(pi, 0, next_buf);
+                                if (pipe_ok) pipe_ok = maybe_prefetch_after(prev_p);
+                                inflight = true; inf_p = pi; inf_h = 0; inf_buf = next_buf;
+                                if (pipe_ok) {
+                                    pipe_ok = lm_run_super_moe_pass3(lm, gg_p, opt.dense, g, pipe[prev_p].il, prev_buf,
+                                                                     halves[prev_h].first, halves[prev_h].second, chunk, err);
+                                }
+                            } else {
+                                pipe_ok = kick_moe(pi, 0, next_buf);
+                                inflight = true; inf_p = pi; inf_h = 0; inf_buf = next_buf;
+                            }
+                            for (int h = 1; h < (int)halves.size() && pipe_ok; ++h) {
+                                const int my_buf = inf_buf ^ 1;
+                                pipe_ok = run_pass1(cur_il, h, my_buf);
+                                if (pipe_ok) pipe_ok = finish_moe(inf_h, inf_buf);
+                                const int prev_h = inf_h, prev_buf = inf_buf;
+                                if (pipe_ok) pipe_ok = kick_moe(pi, h, my_buf);
+                                inflight = true; inf_p = pi; inf_h = h; inf_buf = my_buf;
+                                if (pipe_ok) {
+                                    pipe_ok = lm_run_super_moe_pass3(lm, gg_p, opt.dense, g, cur_il, prev_buf,
+                                                                     halves[prev_h].first, halves[prev_h].second, chunk, err);
+                                }
+                            }
+                            if (!pipe_ok) break;
+                            if (pi + 1 < (int)pipe.size()) {
+                                next_buf = inf_buf ^ 1;
+                                pipe_ok = run_pass1(pipe[pi + 1].il, 0, next_buf);
+                            } else {
+                                pipe_ok = finish_moe(inf_h, inf_buf);
+                                const int done_p = inf_p, done_h = inf_h, done_buf = inf_buf;
+                                inflight = false;
+                                if (pipe_ok) {
+                                    // Kick GPU 1 restore only on final superchunk; keep slots live across intermediate 32K+ superchunks!
+                                    if (is_final_superchunk && peer.has_borrowed_dirty()) peer.restore_borrowed_layers_async(host_src);
+                                    if (want_next_layer_prefetch) {
+                                        lm_start_prefetch(lm, gg_p, wk_p, nb, g.n_experts, pipe.back().il + 1, 0);
+                                    }
+                                    pipe_ok = lm_run_super_moe_pass3(lm, gg_p, opt.dense, g, pipe[done_p].il, done_buf,
+                                                                     halves[done_h].first, halves[done_h].second, chunk, err);
+                                }
+                            }
+                        }
+                    } else {
+                        // Non-overlapped single-pass (e.g. STRATA_HY4_FLASH_PEER_OVERLAP=0 for A/B)
+                        for (int pi = 0; pi < (int)pipe.size() && pipe_ok; ++pi) {
+                            const int cur_il = pipe[pi].il;
+                            for (int h = 0; h < (int)halves.size() && pipe_ok; ++h) {
+                                pipe_ok = run_pass1(cur_il, h, 0) &&
+                                          kick_moe(pi, h, 0) &&
+                                          finish_moe(h, 0);
+                                if (pipe_ok && h + 1 == (int)halves.size()) {
+                                    pipe_ok = maybe_prefetch_after(pi);
+                                }
+                                if (pipe_ok) {
+                                    pipe_ok = lm_run_super_moe_pass3(lm, gg_p, opt.dense, g, cur_il, 0,
+                                                                     halves[h].first, halves[h].second, chunk, err);
+                                }
+                            }
+                        }
+                        if (pipe_ok) {
+                            if (is_final_superchunk && peer.has_borrowed_dirty()) peer.restore_borrowed_layers_async(host_src);
+                            if (want_next_layer_prefetch) {
+                                lm_start_prefetch(lm, gg_p, wk_p, nb, g.n_experts, pipe.back().il + 1, 0);
+                            }
+                        }
+                    }
+                    finish_prewarm(pipe_ok);
+                    if (!pipe_ok) {
+                        if (peer.has_borrowed_dirty()) {
+                            peer.restore_borrowed_layers_async(host_src);
+                            peer.wait_restore_borrowed_layers();
+                        }
+                        opt.cache->len = original;
+                        logits_out.clear();
+                        return false;
+                    }
+                    il = pipe.back().il;
+                    continue;
+                } else if (peer.has_borrowed_dirty()) {
+                    peer.restore_borrowed_layers_async(make_peer_host_source(&gg_p));
+                    peer.wait_restore_borrowed_layers();
+                }
+            }
+            if (il == 1 && opt.dense && opt.dense->work && opt.dense->work->peer &&
+                opt.dense->work->peer->has_borrowed_dirty() && opt.dense->file) {
+                opt.dense->work->peer->restore_borrowed_layers_async(make_peer_host_source(&opt.dense->file->gg));
+                if (!opt.dense->work->peer->wait_restore_borrowed_layers()) {
+                    opt.cache->len = original; logits_out.clear();
+                    err = "layer-major: peer borrowed layer restore failed";
+                    return false;
+                }
+            }
             lm.layer=il;
+            lm.moe_phase = LayerMajorCall::MoePhase::Full;
+            // Wave 10 Stage 10B: Superchunk-wide (e.g. 4096-tok) 0-ULP bit-exact Batched MoE!
+            bool use_super_moe = false;
+            bool super_peer_layer = false;
+            void* gpu0_mmq_ptr = nullptr;
+            std::size_t gpu0_mmq_bytes = 0;
+            const TensorInfo *sti_ge = nullptr, *sti_ue = nullptr, *sti_de = nullptr;
+            if (super_moe_tok > chunk && tokens.size() > (std::size_t)chunk && lm.state_device &&
+                lm.state_storage.p && lm.compute_stream &&
+                il < nb - 1 && g.layers[il].expert_ordinal >= 0 &&
+                opt.dense && opt.dense->work && opt.dense->file &&
+                !opt.on_block && !opt.teacher_state && !opt.on_routing && !opt.poison_scratch && !opt.picture) {
+                auto& wk_s = *opt.dense->work;
+                auto& gg_s = opt.dense->file->gg;
+                super_peer_layer = (wk_s.peer != nullptr && wk_s.peer->has_block(il));
+                sti_ge = gg_s.info(blk(il) + "ffn_gate_exps.weight");
+                sti_ue = gg_s.info(blk(il) + "ffn_up_exps.weight");
+                sti_de = gg_s.info(blk(il) + "ffn_down_exps.weight");
+                const int cap_tok = (int)std::min<std::size_t>((std::size_t)super_moe_tok, tokens.size());
+                if (sti_ge && sti_ue && sti_de &&
+                    moe_mmq_usable((int)sti_ge->type, (int)sti_ue->type, (int)sti_de->type, g.expert_dim, g.expert_ff, cap_tok)) {
+                    if (super_peer_layer) {
+                        use_super_moe = lm.ensure_moe_buffers(cap_tok, g.hidden_dim, g.expert_dim, g.top_k, g.hc_mult, 1);
+                    } else if (!lm.stream_experts && !wk_s.slices.complete) {
+                        const std::size_t need_mmq = latent_moe_mmq_scratch_bytes(
+                            g.expert_dim, g.expert_ff, g.n_experts, g.top_k, cap_tok, 0);
+                        if (lm_carve_gpu0_mmq_scratch(wk_s.sc, gpu0_mmq_ptr, gpu0_mmq_bytes) &&
+                            gpu0_mmq_bytes >= need_mmq &&
+                            lm.ensure_moe_buffers(cap_tok, g.hidden_dim, g.expert_dim, g.top_k, g.hc_mult, 1)) {
+                            use_super_moe = true;
+                        }
+                    }
+                }
+            }
+            if (use_super_moe) {
+                auto& wk_s = *opt.dense->work;
+                auto& gg_s = opt.dense->file->gg;
+                // Avoid a 1-token tail inside superchunk (n==1 uses fused add_post_rms_streams_k in Full mode).
+                std::size_t super_end = tokens.size();
+                if ((super_end % (std::size_t)chunk) == 1) super_end -= 1;
+                // Kick prefetch of non-peer layer il right now so H2D overlaps Pass 1(H0)!
+                if (!super_peer_layer && lm.loaded != il && lm.prefetched_layer != il) {
+                    lm_start_prefetch(lm, gg_s, wk_s, nb, g.n_experts, il, lm.active_slot ^ 1);
+                }
+                for (std::size_t b0 = 0; b0 < super_end; b0 += (std::size_t)super_moe_tok) {
+                    std::size_t bN = std::min((std::size_t)super_moe_tok, super_end - b0);
+                    // Pass 1: Attention + hc_pre_norm_q8 + router + routed_down + shared_expert across bN tokens
+                    lm.moe_phase = LayerMajorCall::MoePhase::Prepare;
+                    lm.moe_active_buf = 0;
+                    for (std::size_t off = 0; off < bN; off += (std::size_t)chunk) {
+                        const std::size_t at = b0 + off;
+                        const std::size_t n = std::min((std::size_t)chunk, bN - off);
+                        std::vector<int32_t> part(tokens.begin() + at, tokens.begin() + at + n);
+                        ForwardOptions co = opt;
+                        co.history = &history;
+                        co.logits_last_only = n > (std::size_t)kGemmT;
+                        const bool final_chunk = (at + n == tokens.size());
+                        co.dfly = final_chunk ? opt.dfly : nullptr;
+                        co.want_logits = false;
+                        co.hidden_out = nullptr;
+                        lm.moe_local_off = off;
+                        lm.state_offset = at * width;
+                        lm.state = nullptr;
+                        opt.cache->len = original + (int)at;
+                        std::vector<float> row;
+                        if (!forward_prefill(gguf_path, g, pack_dir, part, row, err, co)) {
+                            lm.moe_phase = LayerMajorCall::MoePhase::Full;
+                            opt.cache->len = original;
+                            logits_out.clear();
+                            return false;
+                        }
+                    }
+                    lm.moe_phase = LayerMajorCall::MoePhase::Full;
+                    // Pass 2: 0-ULP Bit-Exact bN-token Batched MoE (1 call per 4096 tokens instead of 4x 1024!)
+                    auto& mb = lm.moe_buf[0];
+                    if (super_peer_layer) {
+                        if (!wk_s.peer->prefill_moe_begin(il, mb.routed_in.as<float>(), mb.ids.as<int32_t>(),
+                                                          mb.rw.as<float>(), (int)bN, lm.compute_stream)) {
+                            opt.cache->len = original; logits_out.clear();
+                            err = "super-moe: peer prefill_moe_begin failed at block " + std::to_string(il);
+                            return false;
+                        }
+                        if (il + 1 < nb && !(wk_s.peer && wk_s.peer->has_block(il + 1))) {
+                            lm_start_prefetch(lm, gg_s, wk_s, nb, g.n_experts, il + 1, 0);
+                        }
+                        if (!wk_s.peer->prefill_moe_end(mb.latent.as<float>(), (int)bN, lm.compute_stream)) {
+                            opt.cache->len = original; logits_out.clear();
+                            err = "super-moe: peer prefill_moe_end failed at block " + std::to_string(il);
+                            return false;
+                        }
+                    } else {
+                        const bool kick_next_pf = !(il + 1 == nb - 1 && skip_all_final_ffn);
+                        if (!lm_load_layer_weights(lm, gg_s, wk_s, il, nb, g.n_experts,
+                                                   g.expert_dim, g.expert_ff, lm.compute_stream, err, kick_next_pf)) {
+                            opt.cache->len = original; logits_out.clear();
+                            return false;
+                        }
+                        if (!latent_moe_experts_mmq(mb.routed_in.as<float>(), lm.group, 0,
+                                                    (int)sti_ge->type, (int)sti_ue->type, (int)sti_de->type,
+                                                    g.expert_dim, g.expert_ff, g.n_experts, g.top_k, (int)bN,
+                                                    mb.ids.as<int32_t>(), mb.rw.as<float>(), g.swiglu_clamp,
+                                                    mb.latent.as<float>(), gpu0_mmq_ptr, gpu0_mmq_bytes,
+                                                    lm.compute_stream, lm.identity.as<int32_t>(), g.n_experts)) {
+                            opt.cache->len = original; logits_out.clear();
+                            err = "super-moe: GPU0 latent_moe_experts_mmq failed at block " + std::to_string(il);
+                            return false;
+                        }
+                        if (lm.slot_done_ev[lm.active_slot]) {
+                            cudaEventRecord(lm.slot_done_ev[lm.active_slot], lm.compute_stream);
+                            lm.slot_done_rec[lm.active_slot] = true;
+                        }
+                    }
+                    // Pass 3: routed_up + shexp + post_ffw_norm + hc_post -> lm.state_storage
+                    if (!lm_run_super_moe_pass3(lm, gg_s, opt.dense, g, il, 0, b0, bN, chunk, err)) {
+                        opt.cache->len = original; logits_out.clear();
+                        return false;
+                    }
+                }
+                // Handle rare 1-token tail if tokens.size() % chunk == 1
+                if (super_end < tokens.size()) {
+                    const std::size_t at = super_end;
+                    const std::size_t n = tokens.size() - at;
+                    std::vector<int32_t> part(tokens.begin() + at, tokens.begin() + at + n);
+                    ForwardOptions co = opt;
+                    co.history = &history;
+                    co.logits_last_only = n > (std::size_t)kGemmT;
+                    co.dfly = opt.dfly;
+                    co.want_logits = false;
+                    co.hidden_out = nullptr;
+                    lm.state_offset = at * width;
+                    lm.state = nullptr;
+                    opt.cache->len = original + (int)at;
+                    std::vector<float> row;
+                    if (!forward_prefill(gguf_path, g, pack_dir, part, row, err, co)) {
+                        opt.cache->len = original; logits_out.clear(); return false;
+                    }
+                }
+                continue;
+            }
             for(std::size_t at=0;at<tokens.size();at+=(std::size_t)chunk){
                 const std::size_t n=std::min((std::size_t)chunk,tokens.size()-at);
                 std::vector<int32_t> part(tokens.begin()+at,tokens.begin()+at+n);
@@ -4126,6 +5260,11 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                 co.logits_last_only=n>(std::size_t)kGemmT;
                 const bool final_layer = il == nb - 1;
                 const bool final_chunk = at + n == tokens.size();
+                lm.skip_dead_ffn = final_layer && (
+                    skip_all_final_ffn ||
+                    (!final_chunk && opt.want_logits && opt.logits_last_only &&
+                     !opt.hidden_out && !opt.hidden_all_rows && !opt.on_block &&
+                     !opt.teacher_state && !opt.on_routing && !opt.picture));
                 // Selections belong to individual sparse layers. Collect the last row at each
                 // of them, then publish the hidden state and complete the capture at the head.
                 co.dfly = final_chunk ? opt.dfly : nullptr;
@@ -4169,6 +5308,16 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                 }
             }
         }
+        const bool final_superchunk_exit = (!opt.dense || !opt.dense->work ||
+                                            opt.dense->work->borrow_phase != 1 || !skip_all_final_ffn);
+        if (final_superchunk_exit && opt.dense && opt.dense->work && opt.dense->work->peer &&
+            opt.dense->work->peer->has_borrowed_dirty() && opt.dense->file) {
+            opt.dense->work->peer->restore_borrowed_layers_async(make_peer_host_source(&opt.dense->file->gg));
+            opt.dense->work->peer->wait_restore_borrowed_layers();
+        }
+        if (lm.compute_stream && cudaStreamSynchronize(lm.compute_stream) != cudaSuccess) {
+            opt.cache->len=original;logits_out.clear();err="layer-major: compute stream sync failed";return false;
+        }
         opt.cache->len=original+(int)tokens.size();
         std::fprintf(stderr,"HY4_FLASH_LAYER_MAJOR tokens=%zu chunk=%d layers=%d expert_h2d=%zu expert_d2d=%zu host_state=%zu device_state=%zu total_ms=%.3f streamed_experts=%d\n",
             tokens.size(),chunk,nb,lm.h2d,lm.d2d,lm.state_device?0:lm.state_bytes,lm.state_device?lm.state_bytes:0,
@@ -4183,7 +5332,11 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         into += std::chrono::duration<double>(std::chrono::steady_clock::now() - from).count();
     };
     cudaStream_t stream{};
-    {
+    bool owns_stream = true;
+    if (g_layer_major && g_layer_major->compute_stream) {
+        stream = g_layer_major->compute_stream;
+        owns_stream = false;
+    } else {
         int dev = 0;
         cudaGetDevice(&dev);
         int prio_lo = 0, prio_hi = 0;
@@ -4207,10 +5360,14 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
     }
     struct StreamGuard {
         cudaStream_t s;
+        bool owns = true;
         DenseResidency* packed_owner = nullptr;
+        Scratch* sc = nullptr;
+        cudaStream_t prev_sc_stream = nullptr;
         int exceptions = std::uncaught_exceptions();
         bool verify_barrier = false, completed = false;
         ~StreamGuard() {
+            if (sc) sc->active_stream = prev_sc_stream;
             // Only the opt-in packed path arms this. Reuse the existing async abort protocol:
             // publish error first so already-enqueued GPU waiters can retire before any sync.
             if (packed_owner && std::uncaught_exceptions() > exceptions && packed_owner->work) {
@@ -4228,9 +5385,9 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             // An exception can interrupt the shared-expert branch before its join. A failed verify
             // must drain that stream too, before the caller resets or releases captured buffers.
             if (verify_barrier && !completed) strata::hy4_flash::own::device_sync();
-            cudaStreamDestroy(s);
+            if (owns) cudaStreamDestroy(s);
         }
-    } guard{stream};
+    } guard{stream, owns_stream};
     guard.verify_barrier = opt.exact_columns || opt.dfly != nullptr;
 
     // Enable programmatic dependent launch only on supported devices.
@@ -4280,6 +5437,9 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
     // Prompt reuse does not itself invalidate window captures. Address generation,
     // KV identity, Engram buffer growth and indexer-mode changes do so below.
     Scratch& sc_pool = wk.sc;
+    guard.sc = &sc_pool;
+    guard.prev_sc_stream = sc_pool.active_stream;
+    sc_pool.active_stream = stream;
     if (!gg.ok()) {
         err = "forward_prefill: cannot open " + gguf_path;
         return false;
@@ -4376,7 +5536,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
     std::vector<int32_t> pos((std::size_t) nt);
     for (int i = 0; i < nt; ++i) pos[(std::size_t) i] = base_pos + i;
     S d_pos = sc_pool.get(Scratch::kPos, (std::size_t) nt * 4);
-    cudaMemcpy(d_pos.p, pos.data(), pos.size() * 4, cudaMemcpyHostToDevice);
+    cudaMemcpyAsync(d_pos.p, pos.data(), pos.size() * 4, cudaMemcpyHostToDevice, stream);
 
     // Cached positions are absolute. Initialize the position table once to capacity.
     const int n_kv = opt.cache != nullptr ? opt.cache->len + nt : nt;
@@ -4392,14 +5552,14 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         if (!res->kv_pos_filled) {
             std::vector<int32_t> kvp((std::size_t) kv_stride);
             for (int i = 0; i < kv_stride; ++i) kvp[(std::size_t) i] = i;
-            cudaMemcpy(d_kv_pos.p, kvp.data(), kvp.size() * 4, cudaMemcpyHostToDevice);
+            cudaMemcpyAsync(d_kv_pos.p, kvp.data(), kvp.size() * 4, cudaMemcpyHostToDevice, stream);
             res->kv_pos_filled = true;
         }
         // The two counts the attention half needs that change every token: where to append, and how many
         // keys there now are. On the device so a captured graph can read them instead of baking them.
         const int32_t meta[2] = {(int32_t) opt.cache->len, (int32_t) (opt.cache->len + nt)};
         d_len = sc_pool.get(Scratch::kLen, 2 * sizeof(int32_t));
-        cudaMemcpy(d_len.p, meta, sizeof meta, cudaMemcpyHostToDevice);
+        cudaMemcpyAsync(d_len.p, meta, sizeof meta, cudaMemcpyHostToDevice, stream);
     }
 
     const float rms_eps = g.rms_norm_eps, hc_eps = g.hc_eps, magnitude = g.hc_magnitude;
@@ -4675,16 +5835,24 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         // no earlier GPU computation in this call has consumed them.
         if(sc_pool.generation!=before){
         d_pos=sc_pool.get(Scratch::kPos,(std::size_t)nt*4);
-        if(cudaMemcpy(d_pos.p,pos.data(),pos.size()*4,cudaMemcpyHostToDevice)!=cudaSuccess){err="prefill borrow: position upload failed";return false;}
+        if(cudaMemcpyAsync(d_pos.p,pos.data(),pos.size()*4,cudaMemcpyHostToDevice,stream)!=cudaSuccess){err="prefill borrow: position upload failed";return false;}
         d_kv_pos=sc_pool.get(Scratch::kKvPos,(std::size_t)kv_stride*4);
         if(!res->kv_pos_filled){std::vector<int32_t> kp(kv_stride);for(int i=0;i<kv_stride;++i)kp[i]=i;
-            if(cudaMemcpy(d_kv_pos.p,kp.data(),kp.size()*4,cudaMemcpyHostToDevice)!=cudaSuccess){err="prefill borrow: KV positions failed";return false;}res->kv_pos_filled=true;}
+            if(cudaMemcpyAsync(d_kv_pos.p,kp.data(),kp.size()*4,cudaMemcpyHostToDevice,stream)!=cudaSuccess){err="prefill borrow: KV positions failed";return false;}res->kv_pos_filled=true;}
         d_len=sc_pool.get(Scratch::kLen,8);const int32_t meta[2]={base_pos,base_pos+nt};
-        if(cudaMemcpy(d_len.p,meta,8,cudaMemcpyHostToDevice)!=cudaSuccess){err="prefill borrow: metadata upload failed";return false;}
+        if(cudaMemcpyAsync(d_len.p,meta,8,cudaMemcpyHostToDevice,stream)!=cudaSuccess){err="prefill borrow: metadata upload failed";return false;}
         }
     }
     // Allocate only after dense/tier setup and the prefill loan transition. The outer owner
     // survives scratch relayouts, layer boundaries and small tails; no captured decode uses it.
+    if (!g_layer_major && res && res->work && res->work->peer &&
+        res->work->peer->has_borrowed_dirty() && res->file) {
+        res->work->peer->restore_borrowed_layers_async(make_peer_host_source(&res->file->gg));
+        if (!res->work->peer->wait_restore_borrowed_layers()) {
+            err = "peer borrowed layer restore failed before single-chunk pass";
+            return false;
+        }
+    }
     if(g_layer_major && g_layer_major->state_device){
         auto& lm=*g_layer_major;
         if(!lm.state_storage.p)lm.state_storage=Buf(lm.state_bytes);
@@ -4900,8 +6068,8 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                 if(wk.async_engram_valid_cap[ei]<vb){wk.async_engram_valid[ei]=Buf(vb);wk.async_engram_valid_cap[ei]=vb;}
             }
             if(!wk.async_engram_rows[ei].p || !wk.async_engram_valid[ei].p ||
-               cudaMemcpy(wk.async_engram_rows[ei].p,engram_rows[ei].data(),rb,cudaMemcpyHostToDevice)!=cudaSuccess ||
-               cudaMemcpy(wk.async_engram_valid[ei].p,engram_valid[ei].data(),vb,cudaMemcpyHostToDevice)!=cudaSuccess){
+               cudaMemcpyAsync(wk.async_engram_rows[ei].p,engram_rows[ei].data(),rb,cudaMemcpyHostToDevice,stream)!=cudaSuccess ||
+               cudaMemcpyAsync(wk.async_engram_valid[ei].p,engram_valid[ei].data(),vb,cudaMemcpyHostToDevice,stream)!=cudaSuccess){
                 err="async Engram preupload failed";return false;
             }
         }
@@ -5103,7 +6271,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
     const bool idx_engaged =
         wk.idx != nullptr && opt.cache != nullptr &&
         indexer_plan(g.idx_top_k, g.idx_kpool, g.idx_select_tail, base_pos, nt).engaged;
-    if (wk.idx != nullptr && idx_engaged != wk.idx_engaged) {
+    if (wk.idx != nullptr && !g_layer_major && idx_engaged != wk.idx_engaged) {
         wk.idx_engaged = idx_engaged;
         wk.invalidate_window_graphs();
         wk.invalidate_token_graph();
@@ -5282,8 +6450,8 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                 d_rows=sc_pool.get(Scratch::kEngramRows, rows.size()*4);
                 d_valid=sc_pool.get(Scratch::kEngramValid, valid.size()*4);
                 if (!d_rows.p || !d_valid.p ||
-                    cudaMemcpy(d_rows.p,rows.data(),rows.size()*4,cudaMemcpyHostToDevice) != cudaSuccess ||
-                    cudaMemcpy(d_valid.p,valid.data(),valid.size()*4,cudaMemcpyHostToDevice) != cudaSuccess) {
+                    cudaMemcpyAsync(d_rows.p,rows.data(),rows.size()*4,cudaMemcpyHostToDevice,stream) != cudaSuccess ||
+                    cudaMemcpyAsync(d_valid.p,valid.data(),valid.size()*4,cudaMemcpyHostToDevice,stream) != cudaSuccess) {
                     err = "forward_prefill: cannot upload Engram inputs for " + std::to_string(nt) + " tokens";
                     return false;
                 }
@@ -5790,6 +6958,15 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         }
         // Swap residual buffers on the host after queuing the current layer.
         std::swap(state, next);
+        const bool lm_prepare_only = (g_layer_major && g_layer_major->moe_phase == LayerMajorCall::MoePhase::Prepare &&
+                                      spec.expert_ordinal >= 0);
+        if (lm_prepare_only) {
+            if (cudaMemcpyAsync(g_layer_major->state, state.p, (std::size_t)n_embd * hc * nt * sizeof(float),
+                                cudaMemcpyDeviceToDevice, stream) != cudaSuccess) {
+                err = "forward_prefill: super-moe post-attn state store failed";
+                return false;
+            }
+        }
         if (pt != nullptr) {
             cudaStreamSynchronize(stream);
             tick(pt->attention, t_at);
@@ -5797,6 +6974,10 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         // Freed before the FFN half uploads its own, so a pass that streams peaks at one half of one
         // block. With a residency these are no-ops: the whole point is that the next step finds them.
         hcfn.reset(); qa.reset(); qb.reset(); kvm.reset(); kb.reset(); vb.reset(); agate.reset(); wo.reset();
+
+        // Wave 10: On non-final chunks of the final trunk layer, KV[il] and wk.idx are already written above;
+        // their post-FFN residual is never consumed when only the last token row enters output_head (0-ULP exact!).
+        if (g_layer_major && g_layer_major->skip_dead_ffn && il == n_blocks - 1) continue;
 
         // Step 3: On the last trunk layer in prefill, skip FFN/MoE for non-final prompt tokens when only
         // the last row is consumed by output_head (full KV cache is already written above).
@@ -5879,6 +7060,41 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             }
             const int expert_dim = (int) rd.dim(1), expert_ff = (int) ge_shape[0];
             const int n_expert = (int) gi.dim(1);
+            if (lm_prepare_only) {
+                auto& lm = *g_layer_major;
+                auto& mb = lm.moe_buf[lm.moe_active_buf];
+                const std::size_t loff = lm.moe_local_off;
+                if (cudaMemcpyAsync(mb.post.as<float>() + loff * (std::size_t)hc, post.p,
+                                    (std::size_t)hc * (std::size_t)nt * sizeof(float),
+                                    cudaMemcpyDeviceToDevice, stream) != cudaSuccess) {
+                    err = "forward_prefill: super-moe post copy failed";
+                    return false;
+                }
+                const std::size_t prep_sc_bytes =
+                    ((std::size_t)n_expert * (std::size_t)nt + 2 * (std::size_t)expert_ff * (std::size_t)nt) * sizeof(float) +
+                    own::act_size(n_embd > expert_ff ? n_embd : expert_ff, nt) +
+                    own::act_size(expert_ff, nt) + 1024;
+                S m_sc = sc_pool.get(Scratch::kFfnSc, prep_sc_bytes);
+                if (!m_sc.p) {
+                    err = "forward_prefill: super-moe prepare scratch failed";
+                    return false;
+                }
+                LatentMoeWeights mw{};
+                mw.gate_inp = gi.as<float>();
+                mw.exp_probs_b = pb.p != nullptr ? pb.as<float>() : nullptr;
+                mw.routed_down = rd.p;   mw.routed_down_type = rd.type;
+                mw.gate_shexp = gs.p;    mw.gate_shexp_type = gs.type;
+                mw.up_shexp = us.p;      mw.up_shexp_type = us.type;
+                mw.down_shexp = ds.p;    mw.down_shexp_type = ds.type;
+                latent_moe_prepare(reduced.as<float>(), mw, n_embd, expert_dim, expert_ff, n_expert, g.top_k, nt,
+                                   g.routed_scale,
+                                   mb.routed_in.as<float>() + loff * (std::size_t)expert_dim,
+                                   mb.ids.as<int32_t>() + loff * (std::size_t)g.top_k,
+                                   mb.rw.as<float>() + loff * (std::size_t)g.top_k,
+                                   mb.shexp.as<float>() + loff * (std::size_t)n_embd,
+                                   m_sc.p, stream, f_cur_in);
+                continue;
+            }
             static const bool resident_mmq = [] {
                 const char* v = std::getenv("STRATA_HY4_FLASH_PREFILL_RESIDENT_MMQ");
                 return v != nullptr && std::atoi(v) != 0;
@@ -5962,141 +7178,10 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                     }
                 }
             }
-            // Helper to start async double-buffered prefetch of a future non-peer MoE layer into borrowed_layer slot!
-            auto start_lm_prefetch = [&](int next_il, int target_slot) {
-                if (!g_layer_major || g_layer_major->stream_experts || slices.complete) return;
-                auto& lm = *g_layer_major;
-                if (lm.prefetched_layer == next_il) return;
-                if (next_il < 0 || next_il >= n_blocks) return;
-                if (wk.peer && wk.peer->has_block(next_il)) return;
-                if (!wk.borrowed_layer || wk.borrowed_layer_slot_bytes == 0 ||
-                    wk.borrowed_layer_bytes < 2 * wk.borrowed_layer_slot_bytes) return;
-                if (slices.exclusive && !slices.pinned_ram) return;
-                if (next_il >= (int)slices.pool_of.size() || slices.pool_of[(std::size_t)next_il] < 0) return;
-                const TensorInfo* nts[3] = {
-                    gg.info(blk(next_il) + "ffn_gate_exps.weight"),
-                    gg.info(blk(next_il) + "ffn_up_exps.weight"),
-                    gg.info(blk(next_il) + "ffn_down_exps.weight")
-                };
-                if (!nts[0] || !nts[1] || !nts[2]) return;
-                std::size_t nper[3], noff[3], nbytes = 0;
-                for (int r = 0; r < 3; ++r) {
-                    nper[r] = tensor_payload_bytes(*nts[r]) / n_expert;
-                    noff[r] = nbytes;
-                    nbytes += nper[r] * n_expert;
-                }
-                if (nbytes > wk.borrowed_layer_slot_bytes) return;
-                if (!lm.ensure_prefetch_hw()) return;
-
-                // Resolve all source pointers on main thread before spawning worker (zero shared mutable state!)
-                struct CopyOp { const void* src; void* dst; std::size_t bytes; bool d2d; bool pinned_src; };
-                std::vector<CopyOp> ops;
-                ops.reserve(64);
-                void* slot_base = static_cast<char*>(wk.borrowed_layer) + (std::size_t)target_slot * wk.borrowed_layer_slot_bytes;
-                const auto& npool = slices.pools[(std::size_t)slices.pool_of[(std::size_t)next_il]];
-                std::size_t ph2d = 0, pd2d = 0;
-                for (int r = 0; r < 3; ++r) {
-                    for (int e = 0; e < n_expert;) {
-                        const int slot = slices.slot_of[(std::size_t)next_il * n_expert + e];
-                        int run = 1;
-                        while (e + run < n_expert) {
-                            const int next = slices.slot_of[(std::size_t)next_il * n_expert + e + run];
-                            if (slot < 0 ? next >= 0 : (next != slot + run || npool.stride_r[r] != nper[r])) break;
-                            ++run;
-                        }
-                        if (slices.exclusive && slot < 0) {
-                            auto* dst = static_cast<char*>(slot_base) + noff[r] + (std::size_t)e * nper[r];
-                            for (int j = e; j < e + run; ++j) {
-                                const void* rsrc = slices.ram_plane(next_il * n_expert + j, r);
-                                if (!rsrc) return;
-                                ops.push_back({rsrc, dst, nper[r], false, true});
-                                dst += nper[r];
-                            }
-                            ph2d += (std::size_t)run * nper[r];
-                            e += run;
-                            continue;
-                        }
-                        const std::size_t b = (std::size_t)run * nper[r];
-                        const void* src = slot >= 0
-                            ? static_cast<const char*>(slices.tier.p) + npool.plane[r] + (std::size_t)slot * npool.stride_r[r]
-                            : gg.at(gg.data_start() + nts[r]->offset + (std::size_t)e * nper[r], b);
-                        if (!src) return;
-                        void* dst = static_cast<char*>(slot_base) + noff[r] + (std::size_t)e * nper[r];
-                        ops.push_back({src, dst, b, slot >= 0, slot < 0 && gg.is_pinned_ptr(src, b)});
-                        (slot >= 0 ? pd2d : ph2d) += b;
-                        e += run;
-                    }
-                }
-                lm.join_prefetch();
-                lm.prefetched_layer = next_il;
-                lm.prefetched_slot = target_slot;
-                lm.prefetch_ok = true;
-                lm.prefetch_err.clear();
-                for (int r = 0; r < 3; ++r) { lm.prefetched_off[r] = noff[r]; lm.prefetched_per[r] = nper[r]; }
-                lm.prefetched_h2d = ph2d;
-                lm.prefetched_d2d = pd2d;
-                auto* copy_pool = slices.pool.get();
-                const int dev_id = lm.dev;
-                const bool wait_slot = lm.slot_done_rec[target_slot];
-                lm.prefetch_thread = std::thread([&lm, ops = std::move(ops), target_slot, copy_pool, dev_id, wait_slot]() {
-                    cudaSetDevice(dev_id);
-                    if (wait_slot && cudaStreamWaitEvent(lm.copy_stream, lm.slot_done_ev[target_slot], 0) != cudaSuccess) {
-                        lm.prefetch_ok = false; lm.prefetch_err = "layer-major prefetch: slot wait failed"; return;
-                    }
-                    int bi = 0;
-                    bool in_fl[2] = {false, false};
-                    for (const auto& op : ops) {
-                        if (op.d2d) {
-                            if (cudaMemcpyAsync(op.dst, op.src, op.bytes, cudaMemcpyDeviceToDevice, lm.copy_stream) != cudaSuccess) {
-                                lm.prefetch_ok = false; lm.prefetch_err = "layer-major prefetch: D2D failed"; return;
-                            }
-                        } else if (op.pinned_src || op.bytes < (1u << 20)) {
-                            if (cudaMemcpyAsync(op.dst, op.src, op.bytes, cudaMemcpyHostToDevice, lm.copy_stream) != cudaSuccess) {
-                                lm.prefetch_ok = false; lm.prefetch_err = "layer-major prefetch: H2D failed"; return;
-                            }
-                        } else {
-                            const auto* sb = static_cast<const char*>(op.src);
-                            auto* db = static_cast<char*>(op.dst);
-                            for (std::size_t pos = 0; pos < op.bytes; pos += LayerMajorCall::kPinChunk) {
-                                const std::size_t take = std::min<std::size_t>(LayerMajorCall::kPinChunk, op.bytes - pos);
-                                if (in_fl[bi] && cudaEventSynchronize(lm.pin_ev[bi]) != cudaSuccess) {
-                                    lm.prefetch_ok = false; lm.prefetch_err = "layer-major prefetch: pin sync failed"; return;
-                                }
-                                if (copy_pool && take >= (2u << 20)) {
-                                    constexpr int kParts = 8;
-                                    copy_pool->run(kParts, [&](int part) {
-                                        const std::size_t lo = take * (std::size_t)part / kParts;
-                                        const std::size_t hi = take * (std::size_t)(part + 1) / kParts;
-                                        if (hi > lo) std::memcpy(static_cast<char*>(lm.pin_buf[bi]) + lo, sb + pos + lo, hi - lo);
-                                    });
-                                } else {
-                                    std::memcpy(lm.pin_buf[bi], sb + pos, take);
-                                }
-                                if (cudaMemcpyAsync(db + pos, lm.pin_buf[bi], take, cudaMemcpyHostToDevice, lm.copy_stream) != cudaSuccess ||
-                                    cudaEventRecord(lm.pin_ev[bi], lm.copy_stream) != cudaSuccess) {
-                                    lm.prefetch_ok = false; lm.prefetch_err = "layer-major prefetch: ring H2D failed"; return;
-                                }
-                                in_fl[bi] = true;
-                                bi ^= 1;
-                            }
-                        }
-                    }
-                    if (cudaEventRecord(lm.ready_ev[target_slot], lm.copy_stream) != cudaSuccess) {
-                        lm.prefetch_ok = false; lm.prefetch_err = "layer-major prefetch: ready event failed"; return;
-                    }
-                    for (int i = 0; i < 2; ++i) {
-                        if (in_fl[i] && cudaEventSynchronize(lm.pin_ev[i]) != cudaSuccess) {
-                            lm.prefetch_ok = false; lm.prefetch_err = "layer-major prefetch: pin drain failed"; return;
-                        }
-                    }
-                });
-            };
-
             if (peer_layer) {
                 mw.peer_gpu = wk.peer->handle(il);
-                // If the next layer transitions from peer GPU 1 to GPU 0, prefetch it now while GPU 1 computes!
                 if (g_layer_major && nt > 1 && il + 1 < n_blocks && !(wk.peer && wk.peer->has_block(il + 1))) {
-                    start_lm_prefetch(il + 1, 0);
+                    lm_start_prefetch(*g_layer_major, gg, wk, n_blocks, n_expert, il + 1, 0);
                 }
             } else if(window_decode) {
                 mw.window=&slices.window_exec.layers[il]->device;
@@ -6114,166 +7199,13 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                     return false;
                 }
             } else if (g_layer_major && !g_layer_major->stream_experts && !slices.complete) {
-                auto& lm=*g_layer_major;
-                if(lm.loaded!=il){
-                    std::size_t per[3],off[3],bytes=0;
-                    bool used_prefetch = false;
-                    if (lm.prefetched_layer == il && wk.borrowed_layer && wk.borrowed_layer_slot_bytes > 0) {
-                        lm.join_prefetch();
-                        if (!lm.prefetch_ok) { err = lm.prefetch_err; return false; }
-                        if (cudaStreamWaitEvent(stream, lm.ready_ev[lm.prefetched_slot], 0) != cudaSuccess) {
-                            err = "layer-major: wait prefetch event failed"; return false;
-                        }
-                        lm.active_slot = lm.prefetched_slot;
-                        lm.prefetched_layer = -1;
-                        void* slot_base = static_cast<char*>(wk.borrowed_layer) + (std::size_t)lm.active_slot * wk.borrowed_layer_slot_bytes;
-                        lm.weights = Buf::borrowed(slot_base);
-                        lm.weight_capacity = wk.borrowed_layer_slot_bytes;
-                        for (int r = 0; r < 3; ++r) { off[r] = lm.prefetched_off[r]; per[r] = lm.prefetched_per[r]; }
-                        lm.h2d += lm.prefetched_h2d;
-                        lm.d2d += lm.prefetched_d2d;
-                        used_prefetch = true;
-                    }
-                    if (!used_prefetch) {
-                        const TensorInfo* ts[3]={ti_ge,ti_ue,ti_de};
-                        for(int r=0;r<3;++r){per[r]=tensor_payload_bytes(*ts[r])/n_expert;off[r]=bytes;bytes+=per[r]*n_expert;}
-                        if(wk.borrowed_layer){
-                            const std::size_t cap = wk.borrowed_layer_slot_bytes ? wk.borrowed_layer_slot_bytes : wk.borrowed_layer_bytes;
-                            if(bytes>cap){err="layer-major: borrowed layer buffer is too small";return false;}
-                            lm.active_slot = 0;
-                            lm.weights=Buf::borrowed(wk.borrowed_layer);lm.weight_capacity=cap;
-                        }
-                    const auto& pool=slices.pools[slices.pool_i];
-                    for(int r=0;r<3;++r)for(int e=0;e<n_expert;){
-                        const int slot=slices.slot_of[(std::size_t)il*n_expert+e];int run=1;
-                        while(e+run<n_expert){const int next=slices.slot_of[(std::size_t)il*n_expert+e+run];
-                            if(slot<0 ? next>=0 : (next!=slot+run || pool.stride_r[r]!=per[r]))break;++run;}
-                        if (slices.exclusive && slot < 0) {
-                            auto* dst = static_cast<char*>(lm.weights.p) + off[r] + size_t(e)*per[r];
-                            if (slices.pinned_ram) {
-                                // Direct zero-copy async DMA from already-pinned complement RAM (0 syncs!)
-                                for (int j = e; j < e + run; ++j) {
-                                    const void* rsrc = slices.ram_plane(il*n_expert+j, r);
-                                    if (!rsrc || cudaMemcpyAsync(dst, rsrc, per[r], cudaMemcpyHostToDevice, stream) != cudaSuccess) {
-                                        err = "layer-major: pinned resident expert staging failed"; return false;
-                                    }
-                                    dst += per[r];
-                                }
-                            } else {
-                                for (int j = e; j < e + run; ++j) {
-                                    const uint64_t from = gg.data_start() + ts[r]->offset + size_t(j)*per[r];
-                                    if (!slices.read_plane(gg, il*n_expert+j, r, from, slices.exchange, per[r]) ||
-                                        cudaMemcpyAsync(dst, slices.exchange, per[r], cudaMemcpyHostToDevice, stream) != cudaSuccess ||
-                                        cudaStreamSynchronize(stream) != cudaSuccess) {
-                                        err = "layer-major: resident expert staging failed"; return false;
-                                    }
-                                    dst += per[r];
-                                }
-                            }
-                            lm.h2d += size_t(run)*per[r]; e += run; continue;
-                        }
-                        const void* src=slot>=0?static_cast<const char*>(slices.tier.p)+pool.plane[r]+(std::size_t)slot*pool.stride_r[r]
-                            :gg.at(gg.data_start()+ts[r]->offset+(std::size_t)e*per[r],(std::size_t)run*per[r]);
-                        void* dst=static_cast<char*>(lm.weights.p)+off[r]+(std::size_t)e*per[r];
-                        const size_t bytes=(std::size_t)run*per[r];
-                        if (!src) { err = "layer-major: expert staging null src"; return false; }
-                        if (slot >= 0) {
-                            if (cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, stream) != cudaSuccess) {
-                                err = "layer-major: expert D2D failed"; return false;
-                            }
-                        } else if (!gg.is_pinned_ptr(src, bytes) && bytes >= (1u << 20)) {
-                            // Double-buffered multi-threaded pinned DMA staging: overlaps 100+ GB/s DDR4 memcpy
-                            // with full 24 GB/s PCIe Gen4 pinned H2D when Linux mmap cannot be cudaHostRegistered.
-                            static struct LmPinRing {
-                                enum : std::size_t { kBuf = 16u << 20 };
-                                void* buf[2] = {nullptr, nullptr};
-                                cudaEvent_t ev[2] = {nullptr, nullptr};
-                                int dev = -1;
-                                bool ensure() {
-                                    int cur = 0; cudaGetDevice(&cur);
-                                    if (buf[0] && dev == cur) return true;
-                                    release();
-                                    if (cudaHostAlloc(&buf[0], kBuf, cudaHostAllocDefault) != cudaSuccess ||
-                                        cudaHostAlloc(&buf[1], kBuf, cudaHostAllocDefault) != cudaSuccess ||
-                                        cudaEventCreateWithFlags(&ev[0], cudaEventDisableTiming) != cudaSuccess ||
-                                        cudaEventCreateWithFlags(&ev[1], cudaEventDisableTiming) != cudaSuccess) {
-                                        release(); return false;
-                                    }
-                                    dev = cur; return true;
-                                }
-                                void release() {
-                                    for (int i = 0; i < 2; ++i) {
-                                        if (ev[i]) { cudaEventDestroy(ev[i]); ev[i] = nullptr; }
-                                        if (buf[i]) { cudaFreeHost(buf[i]); buf[i] = nullptr; }
-                                    }
-                                    dev = -1;
-                                }
-                                ~LmPinRing() { release(); }
-                            } ring;
-                            if (ring.ensure()) {
-                                const auto* sbytes = static_cast<const char*>(src);
-                                auto* dbytes = static_cast<char*>(dst);
-                                int bi = 0; bool in_fl[2] = {false, false};
-                                for (std::size_t pos = 0; pos < bytes; pos += LmPinRing::kBuf) {
-                                    const std::size_t take = std::min<std::size_t>(LmPinRing::kBuf, bytes - pos);
-                                    if (in_fl[bi] && cudaEventSynchronize(ring.ev[bi]) != cudaSuccess) {
-                                        err = "layer-major: pinned ring sync failed"; return false;
-                                    }
-                                    if (slices.pool && take >= (2u << 20)) {
-                                        constexpr int kParts = 8;
-                                        slices.pool->run(kParts, [&](int p) {
-                                            const std::size_t lo = take * (std::size_t) p / kParts;
-                                            const std::size_t hi = take * (std::size_t) (p + 1) / kParts;
-                                            if (hi > lo) std::memcpy(static_cast<char*>(ring.buf[bi]) + lo, sbytes + pos + lo, hi - lo);
-                                        });
-                                    } else {
-                                        std::memcpy(ring.buf[bi], sbytes + pos, take);
-                                    }
-                                    if (cudaMemcpyAsync(dbytes + pos, ring.buf[bi], take, cudaMemcpyHostToDevice, stream) != cudaSuccess ||
-                                        cudaEventRecord(ring.ev[bi], stream) != cudaSuccess) {
-                                        err = "layer-major: pinned ring H2D failed"; return false;
-                                    }
-                                    in_fl[bi] = true;
-                                    bi ^= 1;
-                                }
-                                for (int i = 0; i < 2; ++i)
-                                    if (in_fl[i] && cudaEventSynchronize(ring.ev[i]) != cudaSuccess) {
-                                        err = "layer-major: pinned ring drain failed"; return false;
-                                    }
-                            } else if (gg.copy_expert_async(dst, src, bytes, stream) != cudaSuccess) {
-                                err = "layer-major: expert staging failed"; return false;
-                            }
-                        } else if (gg.copy_expert_async(dst, src, bytes, stream) != cudaSuccess) {
-                            err = "layer-major: expert staging failed"; return false;
-                        }
-                        (slot>=0?lm.d2d:lm.h2d)+=(std::size_t)run*per[r];e+=run;
-                    }
-                    } // !used_prefetch
-                    lm.group.gate=static_cast<char*>(lm.weights.p)+off[0];lm.group.gate_stride=per[0];
-                    lm.group.up=static_cast<char*>(lm.weights.p)+off[1];lm.group.up_stride=per[1];
-                    lm.group.down=static_cast<char*>(lm.weights.p)+off[2];lm.group.down_stride=per[2];
-                    lm.group.index=nullptr;lm.loaded=il;
-                    if(lm.identity_count!=n_expert){
-                        lm.identity.reset();lm.identity=Buf((std::size_t)n_expert*4);
-                        std::vector<int32_t> ident(n_expert);for(int e=0;e<n_expert;++e)ident[e]=e;
-                        if(!lm.identity.p || cudaMemcpy(lm.identity.p,ident.data(),ident.size()*4,cudaMemcpyHostToDevice)!=cudaSuccess){err="layer-major: expert identity map failed";return false;}
-                        lm.identity_count=n_expert;
-                    }
-                    // Same free-slot-only prompt admission as B2. The whole layer stays readable until
-                    // every chunk has consumed it; decode's tier never aliases this temporary.
-                    ExpertSlices::PrefillRing bank;bank.dev=lm.weights.p;
-                    for(int r=0;r<3;++r){bank.plane[r]=off[r];bank.stride_r[r]=per[r];}
-                    std::vector<int32_t> all(n_expert);for(int e=0;e<n_expert;++e)all[e]=e;
-                    const char* admit=std::getenv("STRATA_HY4_FLASH_PREFILL_ADMIT");
-                    if(!admit || std::atoi(admit)!=0){
-                        slices.prefill_ring_admit(bank,il,all,stream);
-                        if(wk.borrow_phase==1)for(int e=0;e<n_expert;++e)
-                            wk.borrowed_observed[(std::size_t)il*n_expert+e]=1;
-                    }
-                    // Immediately start async prefetch of layer il+1 into the alternate slot while GPU 0 computes layer il!
-                    start_lm_prefetch(il + 1, lm.active_slot ^ 1);
+                auto& lm = *g_layer_major;
+                if (!lm_load_layer_weights(lm, gg, wk, il, n_blocks, n_expert, expert_dim, expert_ff, stream, err)) {
+                    if (!err.empty()) return false;
                 }
-                mw.resident=&lm.group;mw.resident_base=0;mw.resident_slot_of=lm.identity.as<int32_t>();
+                if (!lm.stream_experts) {
+                    mw.resident = &lm.group; mw.resident_base = 0; mw.resident_slot_of = lm.identity.as<int32_t>();
+                }
             } else if (slices.complete && slices.resident_group(il, &rg)) {
                 mw.resident = &rg;
                 mw.resident_slot_of = static_cast<const int32_t*>(slices.slot_dev.p) +
@@ -6425,7 +7357,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         }
         if (opt.teacher_state != nullptr)
             if (const float* t = opt.teacher_state(il, opt.user)) {
-                cudaMemcpy(state.p, t, (std::size_t) n_embd * hc * nt * 4, cudaMemcpyHostToDevice);
+                cudaMemcpyAsync(state.p, t, (std::size_t) n_embd * hc * nt * 4, cudaMemcpyHostToDevice, stream);
                 cudaStreamSynchronize(stream);
             }
     }
@@ -6566,18 +7498,26 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
        cudaMemcpyAsync(opt.hidden_out,wk.window_hidden.p,(std::size_t)n_embd*head_rows*4,cudaMemcpyDeviceToDevice,stream)!=cudaSuccess) {
         err="window hidden result copy failed";return false;
     }
-    if (cudaStreamSynchronize(stream) != cudaSuccess || cudaGetLastError() != cudaSuccess) {
+    const bool lm_async_chunk = (!owns_stream && g_layer_major && g_layer_major->state_device &&
+                                 !opt.want_logits && !opt.hidden_out && !opt.dfly && !window_decode &&
+                                 opt.on_block == nullptr && opt.teacher_state == nullptr && opt.on_routing == nullptr);
+    if (lm_async_chunk) {
+        if (cudaGetLastError() != cudaSuccess) {
+            err = "forward_prefill: async layer-major chunk launch error";
+            return false;
+        }
+    } else if (cudaStreamSynchronize(stream) != cudaSuccess || cudaGetLastError() != cudaSuccess) {
         err = "forward_prefill: the pass did not complete on the device";
         return false;
     }
     if(window_decode && !slices.drain_window()){err="window supply failed; output not committed";logits_out.clear();return false;}
     window_guard.complete=true;
-    if(g_layer_major){
+    if(g_layer_major && g_layer_major->moe_phase != LayerMajorCall::MoePhase::Prepare && !g_layer_major->skip_dead_ffn){
         auto& lm=*g_layer_major;
         // Copy the FINAL state, not the initial kState pointer: Engram adds one ping-pong swap.
         if(lm.state_device){
             if(cudaMemcpyAsync(lm.state,state.p,(std::size_t)n_embd*hc*nt*4,cudaMemcpyDeviceToDevice,stream)!=cudaSuccess ||
-               cudaStreamSynchronize(stream)!=cudaSuccess){err="layer-major: device state store failed";return false;}
+               (!lm_async_chunk && cudaStreamSynchronize(stream)!=cudaSuccess)){err="layer-major: device state store failed";return false;}
         } else if(cudaMemcpy(lm.state,state.p,(std::size_t)n_embd*hc*nt*4,cudaMemcpyDeviceToHost)!=cudaSuccess){
             err="layer-major: state download failed";return false;}
     }

@@ -28,6 +28,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <condition_variable>
+#include <mutex>
 #include <stdexcept>
 #include <thread>
 #include <vector>
@@ -662,6 +664,8 @@ struct PeerExpertTier::Impl {
         int block = -1;
         int gate_type = 0, up_type = 0, down_type = 0;
         std::size_t gate_per = 0, up_per = 0, down_per = 0;
+        uint64_t gate_off = 0, up_off = 0, down_off = 0;
+        std::size_t slot_bytes = 0;
         void* d_gate = nullptr;
         void* d_up = nullptr;
         void* d_down = nullptr;
@@ -791,6 +795,18 @@ struct PeerExpertTier::Impl {
     float* h_pf_gate0 = nullptr;
     float* h_pf_wo_in = nullptr;
     float* h_pf_wo_out = nullptr;
+    uint16_t* d0_pf_f16 = nullptr;
+    void* d0_pf_gate0 = nullptr;
+    void* d0_pf_wo_in_tmp = nullptr;
+    float* d0_pf_wo_out = nullptr;
+    cudaStream_t d0_attn_dma_stream = nullptr;
+    cudaStream_t d0_moe_dma_stream = nullptr;
+    cudaEvent_t d0_attn_f16_ready = nullptr;
+    cudaEvent_t d0_gate0_ready = nullptr;
+    cudaEvent_t d0_wo_in_ready = nullptr;
+    cudaEvent_t d0_wo_out_ready = nullptr;
+    cudaEvent_t d0_moe_in_ready[2] = {nullptr, nullptr};
+    cudaEvent_t d0_moe_out_ready[2] = {nullptr, nullptr};
     float* d1_pf_reduced = nullptr;
     uint16_t* d1_pf_f16 = nullptr;
     void* d1_pf_q8 = nullptr;
@@ -804,8 +820,12 @@ struct PeerExpertTier::Impl {
 
     cudaStream_t decode_stream = nullptr;
     cudaStream_t prefill_stream = nullptr;
-    cudaEvent_t prefill_done = nullptr;
-    cudaEvent_t primary_d2h_done = nullptr;
+    cudaStream_t moe_prefill_stream = nullptr;
+    cudaEvent_t prefill_done[2] = {nullptr, nullptr};
+    cudaEvent_t primary_d2h_done[2] = {nullptr, nullptr};
+    int pf_ev_slot = 0;
+    int pf_last_done_slot = 0;
+    bool pf_ever_ran = false;
     cudaEvent_t primary_attn_d2h_done = nullptr;
     cudaEvent_t primary_wo_d2h_done = nullptr;
     cudaEvent_t primary_lm_d2h_done = nullptr;
@@ -838,6 +858,198 @@ struct PeerExpertTier::Impl {
     float* d_pf_latent = nullptr;
     void* d_pf_mmq_scratch = nullptr;
     std::size_t d_pf_mmq_bytes = 0;
+    bool d_pf_mmq_borrowed = false;
+    float* d_pf_parts = nullptr;
+    std::size_t d_pf_parts_bytes = 0;
+    int d_pf_row_cap = 0;
+
+    // Wave 10 Stage 10B+10C: Borrowed tail layer slots (layers[N-3], layers[N-2] streaming; layers[N-1] MMQ scratch)
+    bool borrowed_scratch_active = false;
+    bool borrowed_dirty[3] = {false, false, false};  // [0]=N-3, [1]=N-2, [2]=N-1
+    bool borrowed_prefill_held = false;
+    cudaStream_t stream_copy_stream = nullptr;
+    cudaEvent_t stream_ready_ev[2] = {nullptr, nullptr};
+    cudaEvent_t stream_slot_done_ev[2] = {nullptr, nullptr};
+    bool stream_slot_done_rec[2] = {false, false};
+    void* h_stream_pin[2] = {nullptr, nullptr};
+    cudaEvent_t stream_pin_ev[2] = {nullptr, nullptr};
+    static constexpr std::size_t kStreamPinChunk = 16u << 20;
+    std::thread stream_thread;
+    int stream_thread_slot = -1;  // 0, 1 for prefetch; 2 for restore; -1 idle
+    std::atomic<bool> stream_ok{true};
+    ExpertGroup stream_grp[2]{};
+    int stream_types[2][3] = {};
+    int stream_block[2] = {-1, -1};
+    bool restore_in_flight = false;
+    std::mutex stream_mtx;
+
+    // Persistent GPU 1 MoE submission thread: keeps latent_moe_experts_mmq's 4-byte max_rows readback
+    // off the main CPU thread so GPU 0 stays 100% fed with zero main-thread cudaStreamSynchronize!
+    struct MoeSubmitJob {
+        ExpertGroup grp{};
+        int gate_type = 0, up_type = 0, down_type = 0;
+        int track_slot_idx = -1;
+        bool wait_stream_ready = false;
+        int n_tok = 0;
+        int evi = 0;
+    };
+    std::mutex moe_mtx;
+    std::condition_variable moe_cv;
+    std::thread moe_thread;
+    bool moe_stop = false;
+    bool moe_job_pending = false;
+    MoeSubmitJob moe_job{};
+    bool moe_slot_ready[2] = {true, true};
+    bool moe_slot_ok[2] = {true, true};
+
+    void ensure_moe_thread() {
+        if (moe_thread.joinable()) return;
+        moe_stop = false;
+        moe_thread = std::thread([this]() { moe_submit_loop(); });
+    }
+
+    void stop_moe_thread() {
+        if (!moe_thread.joinable()) return;
+        {
+            std::lock_guard<std::mutex> lk(moe_mtx);
+            moe_stop = true;
+        }
+        moe_cv.notify_all();
+        moe_thread.join();
+    }
+
+    void wait_moe_submit_all() {
+        std::unique_lock<std::mutex> lk(moe_mtx);
+        moe_cv.wait(lk, [&]() { return !moe_job_pending && moe_slot_ready[0] && moe_slot_ready[1]; });
+    }
+
+    void moe_submit_loop() {
+        cudaSetDevice(peer_dev);
+        for (;;) {
+            MoeSubmitJob j{};
+            {
+                std::unique_lock<std::mutex> lk(moe_mtx);
+                moe_cv.wait(lk, [&]() { return moe_stop || moe_job_pending; });
+                if (moe_stop && !moe_job_pending) return;
+                j = moe_job;
+                moe_job_pending = false;
+            }
+            bool ok = true;
+            if (j.wait_stream_ready && j.track_slot_idx >= 0 && j.track_slot_idx < 2) {
+                std::lock_guard<std::mutex> slk(stream_mtx);
+                if (stream_thread_slot == j.track_slot_idx) {
+                    if (stream_thread.joinable()) stream_thread.join();
+                    stream_thread_slot = -1;
+                }
+                if (!stream_ok.load(std::memory_order_acquire)) ok = false;
+            }
+            if (ok) {
+                ok = execute_moe_on_peer_dev(j.grp, j.gate_type, j.up_type, j.down_type,
+                                             j.track_slot_idx, j.wait_stream_ready, j.n_tok, j.evi);
+            }
+            {
+                std::lock_guard<std::mutex> lk(moe_mtx);
+                moe_slot_ok[j.evi] = ok;
+                moe_slot_ready[j.evi] = true;
+                if (ok) {
+                    pf_last_done_slot = j.evi;
+                    pf_ever_ran = true;
+                }
+            }
+            moe_cv.notify_all();
+        }
+    }
+
+    bool ensure_stream_hw() {
+        if (stream_copy_stream && stream_ready_ev[0] && h_stream_pin[0]) return true;
+        for (int i = 0; i < 2; ++i) {
+            if (!h_stream_pin[i] && cudaHostAlloc(&h_stream_pin[i], kStreamPinChunk, cudaHostAllocPortable) != cudaSuccess)
+                return false;
+        }
+        ScopedDev dg(peer_dev);
+        if (!stream_copy_stream && cudaStreamCreateWithFlags(&stream_copy_stream, cudaStreamNonBlocking) != cudaSuccess)
+            return false;
+        for (int i = 0; i < 2; ++i) {
+            if (!stream_ready_ev[i] && cudaEventCreateWithFlags(&stream_ready_ev[i], cudaEventDisableTiming) != cudaSuccess)
+                return false;
+            if (!stream_slot_done_ev[i] && cudaEventCreateWithFlags(&stream_slot_done_ev[i], cudaEventDisableTiming) != cudaSuccess)
+                return false;
+            if (!stream_pin_ev[i] && cudaEventCreateWithFlags(&stream_pin_ev[i], cudaEventDisableTiming) != cudaSuccess)
+                return false;
+        }
+        return true;
+    }
+
+    void join_stream_thread() {
+        std::lock_guard<std::mutex> slk(stream_mtx);
+        if (stream_thread.joinable()) stream_thread.join();
+        stream_thread_slot = -1;
+    }
+
+    bool copy_host_blob_to_peer(void* dst, uint64_t off, std::size_t bytes,
+                                const PeerExpertTier::BorrowedHostSource& src,
+                                int& bi, bool in_fl[2]) {
+        const void* ptr = src.map_at ? src.map_at(off, bytes) : nullptr;
+        auto* db = static_cast<char*>(dst);
+        if (ptr && src.is_pinned && src.copy_pinned_async && src.is_pinned(ptr, bytes)) {
+            const auto* sb = static_cast<const char*>(ptr);
+            for (std::size_t pos = 0; pos < bytes; pos += kStreamPinChunk) {
+                const std::size_t take_b = std::min(kStreamPinChunk, bytes - pos);
+                if (src.copy_pinned_async(db + pos, sb + pos, take_b, stream_copy_stream) != 0 ||
+                    cudaEventRecord(stream_pin_ev[0], stream_copy_stream) != cudaSuccess ||
+                    cudaEventSynchronize(stream_pin_ev[0]) != cudaSuccess) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        for (std::size_t pos = 0; pos < bytes; pos += kStreamPinChunk) {
+            const std::size_t take_b = std::min(kStreamPinChunk, bytes - pos);
+            if (ptr) {
+                const auto* sb = static_cast<const char*>(ptr) + pos;
+                if (take_b >= (4u << 20)) {
+                    constexpr int kParts = 4;
+                    std::thread ts[kParts];
+                    for (int t = 0; t < kParts; ++t) {
+                        const std::size_t lo = take_b * static_cast<std::size_t>(t) / kParts;
+                        const std::size_t hi = take_b * static_cast<std::size_t>(t + 1) / kParts;
+                        ts[t] = std::thread([=, dst_p = static_cast<char*>(h_stream_pin[0])]() {
+                            if (hi > lo) std::memcpy(dst_p + lo, sb + lo, hi - lo);
+                        });
+                    }
+                    for (int t = 0; t < kParts; ++t) ts[t].join();
+                } else {
+                    std::memcpy(h_stream_pin[0], sb, take_b);
+                }
+            } else if (!src.pread_at || !pread_parallel_fn(src.pread_at, h_stream_pin[0], take_b, off + pos)) {
+                return false;
+            }
+            if (cudaMemcpyAsync(db + pos, h_stream_pin[0], take_b, cudaMemcpyHostToDevice, stream_copy_stream) != cudaSuccess ||
+                cudaEventRecord(stream_pin_ev[0], stream_copy_stream) != cudaSuccess ||
+                cudaEventSynchronize(stream_pin_ev[0]) != cudaSuccess) {
+                return false;
+            }
+        }
+        (void)bi; (void)in_fl;
+        return true;
+    }
+
+    bool wait_restore_impl() {
+        if (!restore_in_flight) return true;
+        join_stream_thread();
+        bool ok = stream_ok.load(std::memory_order_acquire);
+        if (ok && stream_copy_stream) {
+            ScopedDev dg(peer_dev);
+            if (cudaStreamSynchronize(stream_copy_stream) != cudaSuccess) ok = false;
+        }
+        restore_in_flight = false;
+        borrowed_dirty[0] = borrowed_dirty[1] = borrowed_dirty[2] = false;
+        if (borrowed_prefill_held) {
+            borrowed_prefill_held = false;
+            leave_prefill();
+        }
+        return ok;
+    }
 
     std::vector<LayerSlot> layers;
     std::vector<ShexpSlot> shexp_slots;
@@ -847,7 +1059,12 @@ struct PeerExpertTier::Impl {
     uint32_t* d_shexp_served = nullptr;
 
     std::atomic<bool> stop_flag{false};
-    std::atomic<bool> prefill_busy{false};
+    std::atomic<int> prefill_busy_cnt{0};
+    void enter_prefill() noexcept { prefill_busy_cnt.fetch_add(1, std::memory_order_acq_rel); }
+    void leave_prefill() noexcept {
+        int prev = prefill_busy_cnt.fetch_sub(1, std::memory_order_acq_rel);
+        if (prev <= 0) prefill_busy_cnt.store(0, std::memory_order_release);
+    }
     std::atomic<bool> decode_dirty{false};
     std::thread worker;
 
@@ -871,13 +1088,15 @@ struct PeerExpertTier::Impl {
         const std::size_t in_b = static_cast<std::size_t>(cap) * expert_dim * sizeof(float);
         const std::size_t id_b = static_cast<std::size_t>(cap) * top_k * sizeof(int32_t);
         const std::size_t rw_b = static_cast<std::size_t>(cap) * top_k * sizeof(float);
-        const std::size_t mmq_b = latent_moe_mmq_scratch_bytes(expert_dim, expert_ff, n_expert, top_k, cap);
+        const std::size_t full_mmq_b = latent_moe_mmq_scratch_bytes(expert_dim, expert_ff, n_expert, top_k, cap, 0);
 
         auto free_all = [&]() {
+            wait_moe_submit_all();
             if (prefill_cap_tok > 0) {
                 cudaDeviceSynchronize();
                 ScopedDev dg_sync(peer_dev);
                 if (prefill_stream) cudaStreamSynchronize(prefill_stream);
+                if (moe_prefill_stream) cudaStreamSynchronize(moe_prefill_stream);
             }
             if (h_pf_in) { cudaFreeHost(h_pf_in); h_pf_in = nullptr; }
             if (h_pf_ids) { cudaFreeHost(h_pf_ids); h_pf_ids = nullptr; }
@@ -888,7 +1107,12 @@ struct PeerExpertTier::Impl {
             if (d_pf_ids) { cudaFree(d_pf_ids); d_pf_ids = nullptr; }
             if (d_pf_rw) { cudaFree(d_pf_rw); d_pf_rw = nullptr; }
             if (d_pf_latent) { cudaFree(d_pf_latent); d_pf_latent = nullptr; }
-            if (d_pf_mmq_scratch) { cudaFree(d_pf_mmq_scratch); d_pf_mmq_scratch = nullptr; }
+            if (d_pf_mmq_scratch) {
+                if (!d_pf_mmq_borrowed) cudaFree(d_pf_mmq_scratch);
+                d_pf_mmq_scratch = nullptr;
+                d_pf_mmq_borrowed = false;
+            }
+            if (d_pf_parts) { cudaFree(d_pf_parts); d_pf_parts = nullptr; }
             if (d1_pf_aliased_mmq) {
                 d1_pf_reduced = nullptr; d1_pf_f16 = nullptr; d1_pf_q8 = nullptr;
                 d1_pf_gate = nullptr; d1_pf_gate0 = nullptr; d1_pf_wo_in = nullptr; d1_pf_wo_out = nullptr;
@@ -896,6 +1120,8 @@ struct PeerExpertTier::Impl {
                 pf_attn_cap_tok = 0;
             }
             d_pf_mmq_bytes = 0;
+            d_pf_parts_bytes = 0;
+            d_pf_row_cap = 0;
             prefill_cap_tok = 0;
         };
         free_all();
@@ -913,12 +1139,63 @@ struct PeerExpertTier::Impl {
             if (cudaMalloc(&d_pf_in, in_b) != cudaSuccess ||
                 cudaMalloc(&d_pf_ids, id_b) != cudaSuccess ||
                 cudaMalloc(&d_pf_rw, rw_b) != cudaSuccess ||
-                cudaMalloc(&d_pf_latent, in_b) != cudaSuccess ||
-                (mmq_b > 0 && cudaMalloc(&d_pf_mmq_scratch, mmq_b) != cudaSuccess)) {
+                cudaMalloc(&d_pf_latent, in_b) != cudaSuccess) {
                 free_all();
                 return false;
             }
-            d_pf_mmq_bytes = mmq_b;
+            std::size_t free_b = 0, total_b = 0;
+            cudaMemGetInfo(&free_b, &total_b);
+            constexpr std::size_t kHeadroom = 128u << 20;
+            if (borrowed_scratch_active && layers.size() >= 4 && layers.back().slot_bytes >= full_mmq_b) {
+                d_pf_mmq_scratch = layers.back().d_gate;
+                d_pf_mmq_bytes = layers.back().slot_bytes;
+                d_pf_mmq_borrowed = true;
+                d_pf_row_cap = 0;
+                std::fprintf(stderr, "HY4_FLASH_PEER_SUPER_MOE cap=%d borrowed-slot(L%d) full-pass mmq=%zuMiB slot=%zuMiB free_after=%zuMiB\n",
+                             cap, layers.back().block, full_mmq_b >> 20, layers.back().slot_bytes >> 20, free_b >> 20);
+            } else if (cap <= 1024 || (full_mmq_b + kHeadroom <= free_b)) {
+                if (full_mmq_b > 0 && cudaMalloc(&d_pf_mmq_scratch, full_mmq_b) != cudaSuccess) {
+                    free_all();
+                    return false;
+                }
+                d_pf_mmq_bytes = full_mmq_b;
+                d_pf_row_cap = 0;
+                if (cap > 1024)
+                    std::fprintf(stderr, "HY4_FLASH_PEER_SUPER_MOE cap=%d full-pass mmq=%zuMiB free_before=%zuMiB\n",
+                                 cap, full_mmq_b >> 20, free_b >> 20);
+            } else {
+                const std::size_t parts_b = static_cast<std::size_t>(cap) * top_k * expert_dim * sizeof(float);
+                int chosen_rc = 0;
+                std::size_t chosen_mmq = 0;
+                if (free_b > parts_b + kHeadroom) {
+                    const std::size_t avail = free_b - parts_b - kHeadroom;
+                    for (int rc : {32768, 24000, 22000, 20000, 18000, 16384, 12288, 8192}) {
+                        const std::size_t mb = latent_moe_mmq_scratch_bytes(expert_dim, expert_ff, n_expert, top_k, cap, rc);
+                        if (mb <= avail) { chosen_rc = rc; chosen_mmq = mb; break; }
+                    }
+                }
+                if (chosen_rc > 0 &&
+                    cudaMalloc(&d_pf_parts, parts_b) == cudaSuccess &&
+                    cudaMalloc(&d_pf_mmq_scratch, chosen_mmq) == cudaSuccess) {
+                    d_pf_parts_bytes = parts_b;
+                    d_pf_mmq_bytes = chosen_mmq;
+                    d_pf_row_cap = chosen_rc;
+                    std::fprintf(stderr, "HY4_FLASH_PEER_SUPER_MOE cap=%d sliced row_cap=%d parts=%zuMiB mmq=%zuMiB free_before=%zuMiB\n",
+                                 cap, chosen_rc, parts_b >> 20, chosen_mmq >> 20, free_b >> 20);
+                } else {
+                    cudaGetLastError();
+                    if (d_pf_parts) { cudaFree(d_pf_parts); d_pf_parts = nullptr; }
+                    const std::size_t mmq_1k = latent_moe_mmq_scratch_bytes(expert_dim, expert_ff, n_expert, top_k, 1024, 0);
+                    if (mmq_1k > 0 && cudaMalloc(&d_pf_mmq_scratch, mmq_1k) != cudaSuccess) {
+                        free_all();
+                        return false;
+                    }
+                    d_pf_mmq_bytes = mmq_1k;
+                    d_pf_row_cap = -1;
+                    std::fprintf(stderr, "HY4_FLASH_PEER_SUPER_MOE cap=%d fallback 1k-chunked (free=%zuMiB)\n",
+                                 cap, free_b >> 20);
+                }
+            }
         }
         prefill_cap_tok = cap;
         return true;
@@ -944,6 +1221,11 @@ struct PeerExpertTier::Impl {
                 ScopedDev dg_sync(peer_dev);
                 if (prefill_stream) cudaStreamSynchronize(prefill_stream);
             }
+            if (d0_attn_dma_stream) cudaStreamSynchronize(d0_attn_dma_stream);
+            if (d0_pf_f16) { cudaFree(d0_pf_f16); d0_pf_f16 = nullptr; }
+            if (d0_pf_gate0) { cudaFree(d0_pf_gate0); d0_pf_gate0 = nullptr; }
+            if (d0_pf_wo_in_tmp) { cudaFree(d0_pf_wo_in_tmp); d0_pf_wo_in_tmp = nullptr; }
+            if (d0_pf_wo_out) { cudaFree(d0_pf_wo_out); d0_pf_wo_out = nullptr; }
             if (h_pf_reduced) { cudaFreeHost(h_pf_reduced); h_pf_reduced = nullptr; }
             if (h_pf_gate0) { cudaFreeHost(h_pf_gate0); h_pf_gate0 = nullptr; }
             if (h_pf_wo_in) { cudaFreeHost(h_pf_wo_in); h_pf_wo_in = nullptr; }
@@ -965,43 +1247,72 @@ struct PeerExpertTier::Impl {
         };
         free_all();
 
+        const std::size_t d0_f16_b = static_cast<std::size_t>(cap) * n_embd * sizeof(uint16_t);
+        const std::size_t d0_g0_b = static_cast<std::size_t>(cap) * max_half0 * sizeof(uint16_t);
+        const std::size_t d0_wi_b = static_cast<std::size_t>(cap) * max_half1 * sizeof(uint16_t);
         const unsigned hflags = cudaHostAllocPortable;
-        if (cudaHostAlloc(&h_pf_reduced, red_b, hflags) != cudaSuccess ||
+        // Optional GPU 0 async DMA overlap buffers (~38 MiB total); degrade cleanly to st0 if tight.
+        if (cudaMalloc(&d0_pf_gate0, d0_g0_b) != cudaSuccess ||
+            cudaMalloc(&d0_pf_wo_in_tmp, d0_wi_b) != cudaSuccess ||
+            cudaMalloc(&d0_pf_wo_out, red_b) != cudaSuccess) {
+            cudaGetLastError();
+            if (d0_pf_gate0) { cudaFree(d0_pf_gate0); d0_pf_gate0 = nullptr; }
+            if (d0_pf_wo_in_tmp) { cudaFree(d0_pf_wo_in_tmp); d0_pf_wo_in_tmp = nullptr; }
+            if (d0_pf_wo_out) { cudaFree(d0_pf_wo_out); d0_pf_wo_out = nullptr; }
+        }
+        if (cudaMalloc(&d0_pf_f16, d0_f16_b) != cudaSuccess ||
+            cudaHostAlloc(&h_pf_reduced, red_b, hflags) != cudaSuccess ||
             cudaHostAlloc(&h_pf_gate0, half0_b, hflags) != cudaSuccess ||
             cudaHostAlloc(&h_pf_wo_in, half1_b, hflags) != cudaSuccess ||
             cudaHostAlloc(&h_pf_wo_out, red_b, hflags) != cudaSuccess) {
             free_all();
             return false;
         }
-        // Attention and MoE prefill never overlap on peer_dev: alias d1_pf_* inside d_pf_mmq_scratch (~177 MiB saved!).
+        // Allocate dedicated non-aliased d1_pf_* when GPU 1 has room so attn_gate/wo and MoE overlap concurrently!
         const std::size_t need_dev = align256(red_b) + align256(f16_b) + align256(q8_b) + align256(gfull_b) +
                                      align256(half0_b) + align256(half1_b) + align256(red_b);
-        bool aliased = false;
-        if (ensure_prefill_buffers(cap) && d_pf_mmq_scratch != nullptr && d_pf_mmq_bytes >= need_dev) {
-            char* base = static_cast<char*>(d_pf_mmq_scratch);
-            std::size_t off = 0;
-            auto carve = [&](std::size_t sz) -> void* { void* p = base + off; off += align256(sz); return p; };
-            d1_pf_reduced = static_cast<float*>(carve(red_b));
-            d1_pf_f16 = static_cast<uint16_t*>(carve(f16_b));
-            d1_pf_q8 = carve(q8_b);
-            d1_pf_gate = static_cast<float*>(carve(gfull_b));
-            d1_pf_gate0 = static_cast<float*>(carve(half0_b));
-            d1_pf_wo_in = static_cast<float*>(carve(half1_b));
-            d1_pf_wo_out = static_cast<float*>(carve(red_b));
-            d1_pf_aliased_mmq = true;
-            aliased = true;
-        }
         {
             ScopedDev dg(peer_dev);
-            if (!aliased && (cudaMalloc(&d1_pf_reduced, red_b) != cudaSuccess ||
-                cudaMalloc(&d1_pf_f16, f16_b) != cudaSuccess ||
-                cudaMalloc(&d1_pf_q8, q8_b) != cudaSuccess ||
-                cudaMalloc(&d1_pf_gate, gfull_b) != cudaSuccess ||
-                cudaMalloc(&d1_pf_gate0, half0_b) != cudaSuccess ||
-                cudaMalloc(&d1_pf_wo_in, half1_b) != cudaSuccess ||
-                cudaMalloc(&d1_pf_wo_out, red_b) != cudaSuccess)) {
-                free_all();
-                return false;
+            std::size_t free_b = 0, total_b = 0;
+            cudaMemGetInfo(&free_b, &total_b);
+            const bool want_separate = (free_b > need_dev + (128u << 20));
+            bool sep_ok = false;
+            if (want_separate) {
+                sep_ok = (cudaMalloc(&d1_pf_reduced, red_b) == cudaSuccess &&
+                          cudaMalloc(&d1_pf_f16, f16_b) == cudaSuccess &&
+                          cudaMalloc(&d1_pf_q8, q8_b) == cudaSuccess &&
+                          cudaMalloc(&d1_pf_gate, gfull_b) == cudaSuccess &&
+                          cudaMalloc(&d1_pf_gate0, half0_b) == cudaSuccess &&
+                          cudaMalloc(&d1_pf_wo_in, half1_b) == cudaSuccess &&
+                          cudaMalloc(&d1_pf_wo_out, red_b) == cudaSuccess);
+                if (!sep_ok) {
+                    cudaGetLastError();
+                    if (d1_pf_reduced) { cudaFree(d1_pf_reduced); d1_pf_reduced = nullptr; }
+                    if (d1_pf_f16) { cudaFree(d1_pf_f16); d1_pf_f16 = nullptr; }
+                    if (d1_pf_q8) { cudaFree(d1_pf_q8); d1_pf_q8 = nullptr; }
+                    if (d1_pf_gate) { cudaFree(d1_pf_gate); d1_pf_gate = nullptr; }
+                    if (d1_pf_gate0) { cudaFree(d1_pf_gate0); d1_pf_gate0 = nullptr; }
+                    if (d1_pf_wo_in) { cudaFree(d1_pf_wo_in); d1_pf_wo_in = nullptr; }
+                    if (d1_pf_wo_out) { cudaFree(d1_pf_wo_out); d1_pf_wo_out = nullptr; }
+                }
+            }
+            if (!sep_ok) {
+                if (ensure_prefill_buffers(cap) && d_pf_mmq_scratch != nullptr && d_pf_mmq_bytes >= need_dev) {
+                    char* base = static_cast<char*>(d_pf_mmq_scratch);
+                    std::size_t off = 0;
+                    auto carve = [&](std::size_t sz) -> void* { void* p = base + off; off += align256(sz); return p; };
+                    d1_pf_reduced = static_cast<float*>(carve(red_b));
+                    d1_pf_f16 = static_cast<uint16_t*>(carve(f16_b));
+                    d1_pf_q8 = carve(q8_b);
+                    d1_pf_gate = static_cast<float*>(carve(gfull_b));
+                    d1_pf_gate0 = static_cast<float*>(carve(half0_b));
+                    d1_pf_wo_in = static_cast<float*>(carve(half1_b));
+                    d1_pf_wo_out = static_cast<float*>(carve(red_b));
+                    d1_pf_aliased_mmq = true;
+                } else {
+                    free_all();
+                    return false;
+                }
             }
             if (!d1_dense_gemm) {
                 constexpr std::int64_t kWScratchElems = 24LL * 1024 * 1024;  // 48 MiB fp16
@@ -1178,7 +1489,7 @@ struct PeerExpertTier::Impl {
         }
 
         while (!stop_flag.load(std::memory_order_relaxed)) {
-            if (prefill_busy.load(std::memory_order_acquire)) {
+            if (prefill_busy_cnt.load(std::memory_order_acquire) > 0) {
                 std::this_thread::sleep_for(std::chrono::microseconds(50));
                 continue;
             }
@@ -1377,169 +1688,263 @@ struct PeerExpertTier::Impl {
             own::rms_norm_weighted_wide(out_d0, post_norm_d0, 1, self->n_embd, rms_eps, stream0);
     }
 
-    static bool prefill_begin_cb(void* ctx, int block, const float* routed_in_d0, const int32_t* ids_d0,
-                                 const float* rw_d0, int n_tok, void* stream0) {
-        auto* self = static_cast<Impl*>(ctx);
-        const int si = (block >= 0 && block < self->n_blocks) ? self->block_to_slot[block] : -1;
-        if (si < 0 || n_tok <= 0) return false;
-        LayerSlot& ls = self->layers[si];
-
-        self->prefill_busy.store(true, std::memory_order_release);
-        self->sync_decode_if_dirty();
-        self->pf_t0 = std::chrono::steady_clock::now();
-        if (!self->ensure_prefill_buffers(n_tok)) {
-            self->prefill_busy.store(false, std::memory_order_release);
-            return false;
-        }
-        const std::size_t in_b = static_cast<std::size_t>(n_tok) * self->expert_dim * sizeof(float);
-        const std::size_t id_b = static_cast<std::size_t>(n_tok) * self->top_k * sizeof(int32_t);
-        const std::size_t rw_b = static_cast<std::size_t>(n_tok) * self->top_k * sizeof(float);
-
+    bool execute_moe_on_peer_dev(const ExpertGroup& grp, int gate_type, int up_type, int down_type,
+                                 int track_slot_idx, bool wait_stream_ready, int n_tok, int evi) {
+        const std::size_t in_b = static_cast<std::size_t>(n_tok) * expert_dim * sizeof(float);
+        const std::size_t id_b = static_cast<std::size_t>(n_tok) * top_k * sizeof(int32_t);
+        const std::size_t rw_b = static_cast<std::size_t>(n_tok) * top_k * sizeof(float);
         const bool async_ev = peer_async_sync_enabled();
-        auto st0 = static_cast<cudaStream_t>(stream0);
-        if (cudaMemcpyAsync(self->h_pf_in, routed_in_d0, in_b, cudaMemcpyDeviceToHost, st0) != cudaSuccess ||
-            cudaMemcpyAsync(self->h_pf_ids, ids_d0, id_b, cudaMemcpyDeviceToHost, st0) != cudaSuccess ||
-            cudaMemcpyAsync(self->h_pf_rw, rw_d0, rw_b, cudaMemcpyDeviceToHost, st0) != cudaSuccess ||
-            cudaEventRecord(self->primary_d2h_done, st0) != cudaSuccess ||
-            (!async_ev && cudaEventSynchronize(self->primary_d2h_done) != cudaSuccess)) {
-            self->prefill_busy.store(false, std::memory_order_release);
-            return false;
-        }
-
         bool ok = true;
         {
-            ScopedDev dg(self->peer_dev);
-            if (async_ev && cudaStreamWaitEvent(self->prefill_stream, self->primary_d2h_done, 0) != cudaSuccess) {
+            ScopedDev dg(peer_dev);
+            cudaStream_t mst = (!d1_pf_aliased_mmq && moe_prefill_stream) ? moe_prefill_stream : prefill_stream;
+            if (async_ev && cudaStreamWaitEvent(mst, primary_d2h_done[evi], 0) != cudaSuccess) {
                 ok = false;
             }
-            if (ok && (cudaMemcpyAsync(self->d_pf_in, self->h_pf_in, in_b, cudaMemcpyHostToDevice, self->prefill_stream) != cudaSuccess ||
-                cudaMemcpyAsync(self->d_pf_ids, self->h_pf_ids, id_b, cudaMemcpyHostToDevice, self->prefill_stream) != cudaSuccess ||
-                cudaMemcpyAsync(self->d_pf_rw, self->h_pf_rw, rw_b, cudaMemcpyHostToDevice, self->prefill_stream) != cudaSuccess)) {
+            if (ok && wait_stream_ready && track_slot_idx >= 0 && track_slot_idx < 2) {
+                if (cudaStreamWaitEvent(mst, stream_ready_ev[track_slot_idx], 0) != cudaSuccess) {
+                    ok = false;
+                }
+            }
+            if (ok && (cudaMemcpyAsync(d_pf_in, h_pf_in, in_b, cudaMemcpyHostToDevice, mst) != cudaSuccess ||
+                cudaMemcpyAsync(d_pf_ids, h_pf_ids, id_b, cudaMemcpyHostToDevice, mst) != cudaSuccess ||
+                cudaMemcpyAsync(d_pf_rw, h_pf_rw, rw_b, cudaMemcpyHostToDevice, mst) != cudaSuccess)) {
                 ok = false;
             }
             if (ok) {
-                ExpertGroup grp{};
-                grp.gate = ls.d_gate; grp.gate_stride = ls.gate_per;
-                grp.up = ls.d_up;     grp.up_stride = ls.up_per;
-                grp.down = ls.d_down; grp.down_stride = ls.down_per;
-                grp.index = nullptr;
-
                 bool used_mmq = false;
-                if (n_tok >= kMoeBatchMin && self->d_pf_mmq_scratch != nullptr) {
-                    used_mmq = latent_moe_experts_mmq(
-                        self->d_pf_in, grp, 0, ls.gate_type, ls.up_type, ls.down_type,
-                        self->expert_dim, self->expert_ff, self->n_expert, self->top_k, n_tok,
-                        self->d_pf_ids, self->d_pf_rw, self->swiglu_clamp, self->d_pf_latent,
-                        self->d_pf_mmq_scratch, self->d_pf_mmq_bytes, self->prefill_stream);
+                if (n_tok >= kMoeBatchMin && d_pf_mmq_scratch != nullptr) {
+                    if (d_pf_row_cap > 0 && d_pf_parts != nullptr) {
+                        used_mmq = latent_moe_experts_mmq_sliced(
+                            d_pf_in, grp, gate_type, up_type, down_type,
+                            expert_dim, expert_ff, n_expert, top_k, n_tok,
+                            d_pf_ids, d_pf_rw, swiglu_clamp, d_pf_latent,
+                            d_pf_parts, d_pf_row_cap,
+                            d_pf_mmq_scratch, d_pf_mmq_bytes, mst);
+                    } else if (d_pf_row_cap == 0) {
+                        used_mmq = latent_moe_experts_mmq(
+                            d_pf_in, grp, 0, gate_type, up_type, down_type,
+                            expert_dim, expert_ff, n_expert, top_k, n_tok,
+                            d_pf_ids, d_pf_rw, swiglu_clamp, d_pf_latent,
+                            d_pf_mmq_scratch, d_pf_mmq_bytes, mst);
+                    } else {
+                        used_mmq = true;
+                        for (int off = 0; off < n_tok && used_mmq; off += 1024) {
+                            const int nt = std::min(1024, n_tok - off);
+                            used_mmq = latent_moe_experts_mmq(
+                                d_pf_in + static_cast<std::size_t>(off) * expert_dim,
+                                grp, 0, gate_type, up_type, down_type,
+                                expert_dim, expert_ff, n_expert, top_k, nt,
+                                d_pf_ids + static_cast<std::size_t>(off) * top_k,
+                                d_pf_rw + static_cast<std::size_t>(off) * top_k,
+                                swiglu_clamp,
+                                d_pf_latent + static_cast<std::size_t>(off) * expert_dim,
+                                d_pf_mmq_scratch, d_pf_mmq_bytes, mst);
+                        }
+                    }
                 }
                 if (!used_mmq) {
-                    const std::size_t in_col = own::act_size(self->expert_dim, 1);
-                    const std::size_t q8_col = own::act_size(self->expert_ff, 1);
-                    const int G = n_tok * self->top_k;
-                    const auto align256 = [](std::size_t x) { return (x + 255u) & ~std::size_t(255u); };
-                    const std::size_t b_q8_all = align256(own::act_size(self->expert_dim, n_tok));
-                    const std::size_t b_q8_rep = align256(own::act_size(self->expert_dim, G));
-                    const std::size_t b_gu = align256(static_cast<std::size_t>(G) * self->expert_ff * sizeof(float));
-                    const std::size_t b_q8_ff = align256(own::act_size(self->expert_ff, G));
-                    const std::size_t b_parts = align256(static_cast<std::size_t>(G) * self->expert_dim * sizeof(float));
+                    const std::size_t in_col = own::act_size(expert_dim, 1);
+                    const std::size_t q8_col = own::act_size(expert_ff, 1);
+                    const int G = n_tok * top_k;
+                    const std::size_t b_q8_all = align256(own::act_size(expert_dim, n_tok));
+                    const std::size_t b_q8_rep = align256(static_cast<std::size_t>(G) * in_col);
+                    const std::size_t b_gu = align256(static_cast<std::size_t>(G) * expert_ff * sizeof(float));
+                    const std::size_t b_q8_ff = align256(static_cast<std::size_t>(G) * q8_col);
+                    const std::size_t b_parts = align256(static_cast<std::size_t>(G) * expert_dim * sizeof(float));
                     const std::size_t need = b_q8_all + b_q8_rep + 2u * b_gu + b_q8_ff + b_parts;
-                    if (n_tok > 1 && (in_col % 4 == 0) && self->d_pf_mmq_scratch != nullptr && need <= self->d_pf_mmq_bytes) {
-                        // Wave 9E: Single-launch batched MODE=0 SMEM-LUT grouped GEMV (0-ULP bit-identical, 8x fewer launches!).
-                        char* base = static_cast<char*>(self->d_pf_mmq_scratch);
+                    if (n_tok > 1 && (in_col % 4 == 0) && d_pf_mmq_scratch != nullptr && need <= d_pf_mmq_bytes) {
+                        char* base = static_cast<char*>(d_pf_mmq_scratch);
                         void* wq8_all = base; base += b_q8_all;
                         void* wq8_rep = base; base += b_q8_rep;
                         float* we_gate = reinterpret_cast<float*>(base); base += b_gu;
                         float* we_up = reinterpret_cast<float*>(base); base += b_gu;
                         void* wq8_ff = base; base += b_q8_ff;
                         float* wparts = reinterpret_cast<float*>(base);
-                        own::quantize_act(self->d_pf_in, wq8_all, self->expert_dim, n_tok, self->prefill_stream);
+                        own::quantize_act(d_pf_in, wq8_all, expert_dim, n_tok, mst);
                         const int row_u32 = static_cast<int>(in_col / 4u);
-                        peer_repeat_q8_k<<<grid_256(static_cast<long long>(G) * row_u32), 256, 0, self->prefill_stream>>>(
+                        peer_repeat_q8_k<<<grid_256(static_cast<long long>(G) * row_u32), 256, 0, mst>>>(
                             static_cast<const uint32_t*>(wq8_all), static_cast<uint32_t*>(wq8_rep),
-                            row_u32, self->top_k, n_tok);
-                        if (ls.gate_type != ls.up_type ||
-                            !own::mmvq_grouped_pair(ls.gate_type, ls.d_gate, ls.gate_per, ls.d_up, ls.up_per,
+                            row_u32, top_k, n_tok);
+                        if (gate_type != up_type ||
+                            !own::mmvq_grouped_pair(gate_type, grp.gate, grp.gate_stride, grp.up, grp.up_stride,
                                                     wq8_rep, in_col, we_gate, we_up,
-                                                    self->expert_dim, self->expert_ff, G,
-                                                    self->prefill_stream, self->d_pf_ids, 1)) {
-                            own::mmvq_grouped_context(ls.gate_type, ls.d_gate, ls.gate_per, wq8_rep, in_col,
-                                                      we_gate, self->expert_dim, self->expert_ff, G,
-                                                      self->prefill_stream, self->d_pf_ids, 1);
-                            own::mmvq_grouped_context(ls.up_type, ls.d_up, ls.up_per, wq8_rep, in_col,
-                                                      we_up, self->expert_dim, self->expert_ff, G,
-                                                      self->prefill_stream, self->d_pf_ids, 1);
+                                                    expert_dim, expert_ff, G, mst, d_pf_ids, 1)) {
+                            own::mmvq_grouped_context(gate_type, grp.gate, grp.gate_stride, wq8_rep, in_col,
+                                                      we_gate, expert_dim, expert_ff, G, mst, d_pf_ids, 1);
+                            own::mmvq_grouped_context(up_type, grp.up, grp.up_stride, wq8_rep, in_col,
+                                                      we_up, expert_dim, expert_ff, G, mst, d_pf_ids, 1);
                         }
-                        own::swiglu_clamp_quantize_act(we_gate, we_up, wq8_ff,
-                                                       self->expert_ff, G, self->swiglu_clamp,
-                                                       self->prefill_stream);
-                        own::mmvq_grouped_context(ls.down_type, ls.d_down, ls.down_per, wq8_ff, q8_col,
-                                                  wparts, self->expert_ff, self->expert_dim, G,
-                                                  self->prefill_stream, self->d_pf_ids, 1);
-                        own::moe_combine_multi(wparts, self->d_pf_rw, nullptr, self->d_pf_latent,
-                                               self->expert_dim, self->top_k, n_tok, self->prefill_stream);
+                        own::swiglu_clamp_quantize_act(we_gate, we_up, wq8_ff, expert_ff, G, swiglu_clamp, mst);
+                        own::mmvq_grouped_context(down_type, grp.down, grp.down_stride, wq8_ff, q8_col,
+                                                  wparts, expert_ff, expert_dim, G, mst, d_pf_ids, 1);
+                        own::moe_combine_multi(wparts, d_pf_rw, nullptr, d_pf_latent, expert_dim, top_k, n_tok, mst);
                     } else {
                         for (int t = 0; t < n_tok; ++t) {
-                            const float* xt = self->d_pf_in + static_cast<std::size_t>(t) * self->expert_dim;
-                            const int32_t* it = self->d_pf_ids + static_cast<std::size_t>(t) * self->top_k;
-                            const float* rwt = self->d_pf_rw + static_cast<std::size_t>(t) * self->top_k;
-                            float* lt = self->d_pf_latent + static_cast<std::size_t>(t) * self->expert_dim;
-                            own::quantize_act(xt, self->d_dec_q8_in, self->expert_dim, 1, self->prefill_stream);
-                            if (ls.gate_type != ls.up_type ||
-                                !own::mmvq_grouped_pair(ls.gate_type, ls.d_gate, ls.gate_per, ls.d_up, ls.up_per,
-                                                        self->d_dec_q8_in, 0, self->d_dec_gate, self->d_dec_up,
-                                                        self->expert_dim, self->expert_ff, self->top_k,
-                                                        self->prefill_stream, it, 1)) {
-                                own::mmvq_grouped_context(ls.gate_type, ls.d_gate, ls.gate_per, self->d_dec_q8_in, 0,
-                                                          self->d_dec_gate, self->expert_dim, self->expert_ff, self->top_k,
-                                                          self->prefill_stream, it, 1);
-                                own::mmvq_grouped_context(ls.up_type, ls.d_up, ls.up_per, self->d_dec_q8_in, 0,
-                                                          self->d_dec_up, self->expert_dim, self->expert_ff, self->top_k,
-                                                          self->prefill_stream, it, 1);
+                            const float* xt = d_pf_in + static_cast<std::size_t>(t) * expert_dim;
+                            const int32_t* it = d_pf_ids + static_cast<std::size_t>(t) * top_k;
+                            const float* rwt = d_pf_rw + static_cast<std::size_t>(t) * top_k;
+                            float* lt = d_pf_latent + static_cast<std::size_t>(t) * expert_dim;
+                            own::quantize_act(xt, d_dec_q8_in, expert_dim, 1, mst);
+                            if (gate_type != up_type ||
+                                !own::mmvq_grouped_pair(gate_type, grp.gate, grp.gate_stride, grp.up, grp.up_stride,
+                                                        d_dec_q8_in, 0, d_dec_gate, d_dec_up,
+                                                        expert_dim, expert_ff, top_k, mst, it, 1)) {
+                                own::mmvq_grouped_context(gate_type, grp.gate, grp.gate_stride, d_dec_q8_in, 0,
+                                                          d_dec_gate, expert_dim, expert_ff, top_k, mst, it, 1);
+                                own::mmvq_grouped_context(up_type, grp.up, grp.up_stride, d_dec_q8_in, 0,
+                                                          d_dec_up, expert_dim, expert_ff, top_k, mst, it, 1);
                             }
-                            own::swiglu_clamp_quantize_act(self->d_dec_gate, self->d_dec_up, self->d_dec_q8_ff,
-                                                           self->expert_ff, self->top_k, self->swiglu_clamp,
-                                                           self->prefill_stream);
-                            own::mmvq_grouped_context(ls.down_type, ls.d_down, ls.down_per, self->d_dec_q8_ff, q8_col,
-                                                      self->d_dec_parts, self->expert_ff, self->expert_dim, self->top_k,
-                                                      self->prefill_stream, it, 1);
-                            own::moe_combine_multi(self->d_dec_parts, rwt, nullptr, lt, self->expert_dim, self->top_k,
-                                                   1, self->prefill_stream);
+                            own::swiglu_clamp_quantize_act(d_dec_gate, d_dec_up, d_dec_q8_ff,
+                                                           expert_ff, top_k, swiglu_clamp, mst);
+                            own::mmvq_grouped_context(down_type, grp.down, grp.down_stride, d_dec_q8_ff, q8_col,
+                                                      d_dec_parts, expert_ff, expert_dim, top_k, mst, it, 1);
+                            own::moe_combine_multi(d_dec_parts, rwt, nullptr, lt, expert_dim, top_k, 1, mst);
                         }
                     }
                 }
-                if (cudaMemcpyAsync(self->h_pf_latent, self->d_pf_latent, in_b, cudaMemcpyDeviceToHost,
-                                    self->prefill_stream) != cudaSuccess ||
-                    cudaEventRecord(self->prefill_done, self->prefill_stream) != cudaSuccess) {
+                if (track_slot_idx >= 0 && track_slot_idx < 2 && stream_slot_done_ev[track_slot_idx]) {
+                    cudaEventRecord(stream_slot_done_ev[track_slot_idx], mst);
+                    stream_slot_done_rec[track_slot_idx] = true;
+                }
+                if (cudaMemcpyAsync(h_pf_latent, d_pf_latent, in_b, cudaMemcpyDeviceToHost, mst) != cudaSuccess ||
+                    cudaEventRecord(prefill_done[evi], mst) != cudaSuccess) {
                     ok = false;
                 }
             }
         }
-        if (!ok) self->prefill_busy.store(false, std::memory_order_release);
         return ok;
+    }
+
+    bool prefill_moe_launch_group(const ExpertGroup& grp, int gate_type, int up_type, int down_type,
+                                  int track_slot_idx, bool wait_stream_ready,
+                                  const float* routed_in_d0, const int32_t* ids_d0,
+                                  const float* rw_d0, int n_tok, void* stream0) {
+        if (n_tok <= 0) return false;
+        enter_prefill();
+        sync_decode_if_dirty();
+        pf_t0 = std::chrono::steady_clock::now();
+        if (!ensure_prefill_buffers(n_tok)) {
+            leave_prefill();
+            return false;
+        }
+        const std::size_t in_b = static_cast<std::size_t>(n_tok) * expert_dim * sizeof(float);
+        const std::size_t id_b = static_cast<std::size_t>(n_tok) * top_k * sizeof(int32_t);
+        const std::size_t rw_b = static_cast<std::size_t>(n_tok) * top_k * sizeof(float);
+
+        const int evi = pf_ev_slot;
+        const bool async_ev = peer_async_sync_enabled();
+        auto st0 = static_cast<cudaStream_t>(stream0);
+        const bool use_d0_moe_dma = async_ev && (d0_moe_dma_stream != nullptr) &&
+                                    (d0_moe_in_ready[evi] != nullptr) && (d0_moe_out_ready[evi] != nullptr);
+        cudaStream_t d2h_st = use_d0_moe_dma ? d0_moe_dma_stream : st0;
+        if (use_d0_moe_dma &&
+            (cudaEventRecord(d0_moe_in_ready[evi], st0) != cudaSuccess ||
+             cudaStreamWaitEvent(d0_moe_dma_stream, d0_moe_in_ready[evi], 0) != cudaSuccess)) {
+            leave_prefill();
+            return false;
+        }
+        if (cudaMemcpyAsync(h_pf_in, routed_in_d0, in_b, cudaMemcpyDeviceToHost, d2h_st) != cudaSuccess ||
+            cudaMemcpyAsync(h_pf_ids, ids_d0, id_b, cudaMemcpyDeviceToHost, d2h_st) != cudaSuccess ||
+            cudaMemcpyAsync(h_pf_rw, rw_d0, rw_b, cudaMemcpyDeviceToHost, d2h_st) != cudaSuccess ||
+            cudaEventRecord(primary_d2h_done[evi], d2h_st) != cudaSuccess ||
+            (!async_ev && cudaEventSynchronize(primary_d2h_done[evi]) != cudaSuccess)) {
+            leave_prefill();
+            return false;
+        }
+
+        if (async_ev) {
+            ensure_moe_thread();
+            {
+                std::unique_lock<std::mutex> lk(moe_mtx);
+                moe_cv.wait(lk, [&]() { return !moe_job_pending; });
+                moe_slot_ready[evi] = false;
+                moe_slot_ok[evi] = true;
+                moe_job = MoeSubmitJob{grp, gate_type, up_type, down_type, track_slot_idx, wait_stream_ready, n_tok, evi};
+                moe_job_pending = true;
+            }
+            moe_cv.notify_all();
+            return true;
+        }
+        const bool ok = execute_moe_on_peer_dev(grp, gate_type, up_type, down_type,
+                                                track_slot_idx, wait_stream_ready, n_tok, evi);
+        if (ok) {
+            pf_last_done_slot = evi;
+            pf_ever_ran = true;
+        } else {
+            leave_prefill();
+        }
+        return ok;
+    }
+
+    static bool prefill_begin_cb(void* ctx, int block, const float* routed_in_d0, const int32_t* ids_d0,
+                                 const float* rw_d0, int n_tok, void* stream0) {
+        auto* self = static_cast<Impl*>(ctx);
+        const int si = (block >= 0 && block < self->n_blocks) ? self->block_to_slot[block] : -1;
+        if (si < 0 || n_tok <= 0) return false;
+        if (self->borrowed_scratch_active && si == static_cast<int>(self->layers.size()) - 1) return false;
+        LayerSlot& ls = self->layers[si];
+        ExpertGroup grp{};
+        grp.gate = ls.d_gate; grp.gate_stride = ls.gate_per;
+        grp.up = ls.d_up;     grp.up_stride = ls.up_per;
+        grp.down = ls.d_down; grp.down_stride = ls.down_per;
+        grp.index = nullptr;
+        int track_slot = -1;
+        if (self->borrowed_scratch_active && self->layers.size() >= 4) {
+            const int n = static_cast<int>(self->layers.size());
+            if (si == n - 3) track_slot = 0;
+            else if (si == n - 2) track_slot = 1;
+        }
+        return self->prefill_moe_launch_group(grp, ls.gate_type, ls.up_type, ls.down_type,
+                                              track_slot, false,
+                                              routed_in_d0, ids_d0, rw_d0, n_tok, stream0);
     }
 
     static bool prefill_end_cb(void* ctx, float* latent_d0, int n_tok, void* stream0) {
         auto* self = static_cast<Impl*>(ctx);
+        const int evi = self->pf_ev_slot;
+        self->pf_ev_slot ^= 1;
         const bool async_ev = peer_async_sync_enabled();
         auto st0 = static_cast<cudaStream_t>(stream0);
+        const std::size_t out_b = static_cast<std::size_t>(n_tok) * self->expert_dim * sizeof(float);
+        bool ok = true;
         if (async_ev) {
-            if (cudaStreamWaitEvent(st0, self->prefill_done, 0) != cudaSuccess) {
-                self->prefill_busy.store(false, std::memory_order_release);
+            bool sub_ok = true;
+            {
+                std::unique_lock<std::mutex> lk(self->moe_mtx);
+                self->moe_cv.wait(lk, [&]() { return self->moe_slot_ready[evi]; });
+                sub_ok = self->moe_slot_ok[evi];
+            }
+            if (!sub_ok) {
+                self->leave_prefill();
                 return false;
+            }
+            const bool use_d0_moe_dma = (self->d0_moe_dma_stream != nullptr) && (self->d0_moe_out_ready[evi] != nullptr);
+            if (use_d0_moe_dma) {
+                if (cudaStreamWaitEvent(self->d0_moe_dma_stream, self->prefill_done[evi], 0) != cudaSuccess ||
+                    cudaMemcpyAsync(latent_d0, self->h_pf_latent, out_b, cudaMemcpyHostToDevice, self->d0_moe_dma_stream) != cudaSuccess ||
+                    cudaEventRecord(self->d0_moe_out_ready[evi], self->d0_moe_dma_stream) != cudaSuccess ||
+                    cudaStreamWaitEvent(st0, self->d0_moe_out_ready[evi], 0) != cudaSuccess) {
+                    ok = false;
+                }
+            } else {
+                if (cudaStreamWaitEvent(st0, self->prefill_done[evi], 0) != cudaSuccess ||
+                    cudaMemcpyAsync(latent_d0, self->h_pf_latent, out_b, cudaMemcpyHostToDevice, st0) != cudaSuccess) {
+                    ok = false;
+                }
             }
         } else {
             ScopedDev dg(self->peer_dev);
-            if (cudaEventSynchronize(self->prefill_done) != cudaSuccess) {
-                self->prefill_busy.store(false, std::memory_order_release);
+            if (cudaEventSynchronize(self->prefill_done[evi]) != cudaSuccess) {
+                self->leave_prefill();
                 return false;
             }
+            ok = cudaMemcpyAsync(latent_d0, self->h_pf_latent, out_b, cudaMemcpyHostToDevice, st0) == cudaSuccess;
         }
-        const std::size_t out_b = static_cast<std::size_t>(n_tok) * self->expert_dim * sizeof(float);
-        const bool ok = cudaMemcpyAsync(latent_d0, self->h_pf_latent, out_b, cudaMemcpyHostToDevice, st0) == cudaSuccess;
         self->prefill_calls += 1;
         self->prefill_tokens += static_cast<uint64_t>(n_tok);
         self->prefill_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - self->pf_t0).count();
-        self->prefill_busy.store(false, std::memory_order_release);
+        self->leave_prefill();
         return ok;
     }
 
@@ -1553,22 +1958,44 @@ struct PeerExpertTier::Impl {
             if (ab.h_wo_mb) store_rel(&ab.h_wo_mb->error, 1u);
         }
         if (h_lm_mb) store_rel(&h_lm_mb->error, 1u);
+        stop_moe_thread();
+        join_stream_thread();
         if (worker.joinable()) worker.join();
+        for (int i = 0; i < 2; ++i) {
+            if (h_stream_pin[i]) { cudaFreeHost(h_stream_pin[i]); h_stream_pin[i] = nullptr; }
+        }
 
         {
             ScopedDev dg0(primary_dev);
-            if (primary_d2h_done) { cudaEventDestroy(primary_d2h_done); primary_d2h_done = nullptr; }
+            for (int i = 0; i < 2; ++i) {
+            if (primary_d2h_done[i]) { cudaEventDestroy(primary_d2h_done[i]); primary_d2h_done[i] = nullptr; }
+        }
             if (primary_attn_d2h_done) { cudaEventDestroy(primary_attn_d2h_done); primary_attn_d2h_done = nullptr; }
             if (primary_wo_d2h_done) { cudaEventDestroy(primary_wo_d2h_done); primary_wo_d2h_done = nullptr; }
             if (primary_lm_d2h_done) { cudaEventDestroy(primary_lm_d2h_done); primary_lm_d2h_done = nullptr; }
             if (d0_dense_arena) { cudaFree(d0_dense_arena); d0_dense_arena = nullptr; }
             if (d0_pf_lm_tmp0) { cudaFree(d0_pf_lm_tmp0); d0_pf_lm_tmp0 = nullptr; }
             if (d0_pf_lm_tmp1) { cudaFree(d0_pf_lm_tmp1); d0_pf_lm_tmp1 = nullptr; }
+            if (d0_attn_dma_stream) { cudaStreamSynchronize(d0_attn_dma_stream); cudaStreamDestroy(d0_attn_dma_stream); d0_attn_dma_stream = nullptr; }
+            if (d0_moe_dma_stream) { cudaStreamSynchronize(d0_moe_dma_stream); cudaStreamDestroy(d0_moe_dma_stream); d0_moe_dma_stream = nullptr; }
+            if (d0_attn_f16_ready) { cudaEventDestroy(d0_attn_f16_ready); d0_attn_f16_ready = nullptr; }
+            if (d0_gate0_ready) { cudaEventDestroy(d0_gate0_ready); d0_gate0_ready = nullptr; }
+            if (d0_wo_in_ready) { cudaEventDestroy(d0_wo_in_ready); d0_wo_in_ready = nullptr; }
+            if (d0_wo_out_ready) { cudaEventDestroy(d0_wo_out_ready); d0_wo_out_ready = nullptr; }
+            for (int i = 0; i < 2; ++i) {
+                if (d0_moe_in_ready[i]) { cudaEventDestroy(d0_moe_in_ready[i]); d0_moe_in_ready[i] = nullptr; }
+                if (d0_moe_out_ready[i]) { cudaEventDestroy(d0_moe_out_ready[i]); d0_moe_out_ready[i] = nullptr; }
+            }
+            if (d0_pf_f16) { cudaFree(d0_pf_f16); d0_pf_f16 = nullptr; }
+            if (d0_pf_gate0) { cudaFree(d0_pf_gate0); d0_pf_gate0 = nullptr; }
+            if (d0_pf_wo_in_tmp) { cudaFree(d0_pf_wo_in_tmp); d0_pf_wo_in_tmp = nullptr; }
+            if (d0_pf_wo_out) { cudaFree(d0_pf_wo_out); d0_pf_wo_out = nullptr; }
         }
         if (peer_dev >= 0) {
             ScopedDev dg(peer_dev);
             if (decode_stream) cudaStreamSynchronize(decode_stream);
             if (prefill_stream) cudaStreamSynchronize(prefill_stream);
+            if (moe_prefill_stream) cudaStreamSynchronize(moe_prefill_stream);
             if (token_decode_graph) { cudaGraphExecDestroy(token_decode_graph); token_decode_graph = nullptr; }
             if (lm_head_graph) { cudaGraphExecDestroy(lm_head_graph); lm_head_graph = nullptr; }
             for (auto& ls : layers) {
@@ -1577,18 +2004,30 @@ struct PeerExpertTier::Impl {
             d1_dense_gemm.reset();
             if (d1_dg_wscratch) { cudaFree(d1_dg_wscratch); d1_dg_wscratch = nullptr; }
             if (d1_dg_workspace) { cudaFree(d1_dg_workspace); d1_dg_workspace = nullptr; }
-            if (prefill_done) { cudaEventDestroy(prefill_done); prefill_done = nullptr; }
+            for (int i = 0; i < 2; ++i) {
+                if (prefill_done[i]) { cudaEventDestroy(prefill_done[i]); prefill_done[i] = nullptr; }
+                if (stream_ready_ev[i]) { cudaEventDestroy(stream_ready_ev[i]); stream_ready_ev[i] = nullptr; }
+                if (stream_slot_done_ev[i]) { cudaEventDestroy(stream_slot_done_ev[i]); stream_slot_done_ev[i] = nullptr; }
+                if (stream_pin_ev[i]) { cudaEventDestroy(stream_pin_ev[i]); stream_pin_ev[i] = nullptr; }
+            }
+            if (stream_copy_stream) { cudaStreamSynchronize(stream_copy_stream); cudaStreamDestroy(stream_copy_stream); stream_copy_stream = nullptr; }
             if (pf_gate_done) { cudaEventDestroy(pf_gate_done); pf_gate_done = nullptr; }
             if (pf_wo_done) { cudaEventDestroy(pf_wo_done); pf_wo_done = nullptr; }
             if (pf_lm_done) { cudaEventDestroy(pf_lm_done); pf_lm_done = nullptr; }
             if (decode_stream) { cudaStreamDestroy(decode_stream); decode_stream = nullptr; }
             if (prefill_stream) { cudaStreamSynchronize(prefill_stream); cudaStreamDestroy(prefill_stream); prefill_stream = nullptr; }
+            if (moe_prefill_stream) { cudaStreamSynchronize(moe_prefill_stream); cudaStreamDestroy(moe_prefill_stream); moe_prefill_stream = nullptr; }
             if (d_dec_arena) { cudaFree(d_dec_arena); d_dec_arena = nullptr; }
             if (d_pf_in) { cudaFree(d_pf_in); d_pf_in = nullptr; }
             if (d_pf_ids) { cudaFree(d_pf_ids); d_pf_ids = nullptr; }
             if (d_pf_rw) { cudaFree(d_pf_rw); d_pf_rw = nullptr; }
             if (d_pf_latent) { cudaFree(d_pf_latent); d_pf_latent = nullptr; }
-            if (d_pf_mmq_scratch) { cudaFree(d_pf_mmq_scratch); d_pf_mmq_scratch = nullptr; }
+            if (d_pf_mmq_scratch) {
+                if (!d_pf_mmq_borrowed) cudaFree(d_pf_mmq_scratch);
+                d_pf_mmq_scratch = nullptr;
+                d_pf_mmq_borrowed = false;
+            }
+            if (d_pf_parts) { cudaFree(d_pf_parts); d_pf_parts = nullptr; d_pf_parts_bytes = 0; d_pf_row_cap = 0; }
             if (d1_pf_lm_in) { cudaFree(d1_pf_lm_in); d1_pf_lm_in = nullptr; }
             if (d1_pf_lm_out) { cudaFree(d1_pf_lm_out); d1_pf_lm_out = nullptr; }
             if (!d1_pf_aliased_mmq) {
@@ -1833,7 +2272,22 @@ bool PeerExpertTier::init(int peer_dev, int primary_dev, const PeerReadFn& reade
     }
 
     const auto t_start = std::chrono::steady_clock::now();
-    if (cudaEventCreateWithFlags(&p_->primary_d2h_done, cudaEventDisableTiming) != cudaSuccess ||
+    {
+        int p0_lo = 0, p0_hi = 0;
+        cudaDeviceGetStreamPriorityRange(&p0_lo, &p0_hi);
+        cudaStreamCreateWithPriority(&p_->d0_attn_dma_stream, cudaStreamNonBlocking, p0_hi);
+        cudaStreamCreateWithPriority(&p_->d0_moe_dma_stream, cudaStreamNonBlocking, p0_hi);
+        cudaEventCreateWithFlags(&p_->d0_attn_f16_ready, cudaEventDisableTiming);
+        cudaEventCreateWithFlags(&p_->d0_gate0_ready, cudaEventDisableTiming);
+        cudaEventCreateWithFlags(&p_->d0_wo_in_ready, cudaEventDisableTiming);
+        cudaEventCreateWithFlags(&p_->d0_wo_out_ready, cudaEventDisableTiming);
+        cudaEventCreateWithFlags(&p_->d0_moe_in_ready[0], cudaEventDisableTiming);
+        cudaEventCreateWithFlags(&p_->d0_moe_in_ready[1], cudaEventDisableTiming);
+        cudaEventCreateWithFlags(&p_->d0_moe_out_ready[0], cudaEventDisableTiming);
+        cudaEventCreateWithFlags(&p_->d0_moe_out_ready[1], cudaEventDisableTiming);
+    }
+    if (cudaEventCreateWithFlags(&p_->primary_d2h_done[0], cudaEventDisableTiming) != cudaSuccess ||
+        cudaEventCreateWithFlags(&p_->primary_d2h_done[1], cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&p_->primary_attn_d2h_done, cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&p_->primary_wo_d2h_done, cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&p_->primary_lm_d2h_done, cudaEventDisableTiming) != cudaSuccess) {
@@ -1864,9 +2318,13 @@ bool PeerExpertTier::init(int peer_dev, int primary_dev, const PeerReadFn& reade
         own::prepare_decode_mv_device();
         ScopedDev dg(peer_dev);
         own::prepare_decode_mv_device();
+        int prio_lo = 0, prio_hi = 0;
+        cudaDeviceGetStreamPriorityRange(&prio_lo, &prio_hi);
         if (cudaStreamCreateWithFlags(&p_->decode_stream, cudaStreamNonBlocking) != cudaSuccess ||
-            cudaStreamCreateWithFlags(&p_->prefill_stream, cudaStreamNonBlocking) != cudaSuccess ||
-            cudaEventCreateWithFlags(&p_->prefill_done, cudaEventDisableTiming) != cudaSuccess ||
+            cudaStreamCreateWithPriority(&p_->prefill_stream, cudaStreamNonBlocking, prio_hi) != cudaSuccess ||
+            cudaStreamCreateWithPriority(&p_->moe_prefill_stream, cudaStreamNonBlocking, prio_lo) != cudaSuccess ||
+            cudaEventCreateWithFlags(&p_->prefill_done[0], cudaEventDisableTiming) != cudaSuccess ||
+            cudaEventCreateWithFlags(&p_->prefill_done[1], cudaEventDisableTiming) != cudaSuccess ||
             cudaEventCreateWithFlags(&p_->pf_gate_done, cudaEventDisableTiming) != cudaSuccess ||
             cudaEventCreateWithFlags(&p_->pf_wo_done, cudaEventDisableTiming) != cudaSuccess ||
             cudaEventCreateWithFlags(&p_->pf_lm_done, cudaEventDisableTiming) != cudaSuccess) {
@@ -2224,11 +2682,13 @@ bool PeerExpertTier::init(int peer_dev, int primary_dev, const PeerReadFn& reade
         ls.block = c.block;
         ls.gate_type = c.gate_type; ls.up_type = c.up_type; ls.down_type = c.down_type;
         ls.gate_per = c.gate_per;   ls.up_per = c.up_per;   ls.down_per = c.down_per;
+        ls.gate_off = c.gate_off;   ls.up_off = c.up_off;   ls.down_off = c.down_off;
         p_->block_to_slot[c.block] = static_cast<int>(i);
 
         const std::size_t gb = c.gate_per * n_expert;
         const std::size_t ub = c.up_per * n_expert;
         const std::size_t db = c.down_per * n_expert;
+        ls.slot_bytes = align256(gb) + align256(ub) + align256(db);
         ls.d_gate = wptr; wptr += align256(gb);
         ls.d_up = wptr;   wptr += align256(ub);
         ls.d_down = wptr; wptr += align256(db);
@@ -2279,11 +2739,11 @@ bool PeerExpertTier::init(int peer_dev, int primary_dev, const PeerReadFn& reade
         return false;
     }
 
-    if (!chosen.empty() && !p_->ensure_prefill_buffers(1024)) {
-        std::fprintf(stderr, "HY4_FLASH_PEER_TIER warning: 1024-token MoE prefill scratch prealloc failed\n");
-    }
     if (do_attn_tp && !p_->ensure_attn_prefill_buffers(1024)) {
         std::fprintf(stderr, "HY4_FLASH_PEER_TIER warning: 1024-token attn prefill scratch prealloc failed\n");
+    }
+    if (!chosen.empty() && !p_->ensure_prefill_buffers(1024)) {
+        std::fprintf(stderr, "HY4_FLASH_PEER_TIER warning: 1024-token MoE prefill scratch prealloc failed\n");
     }
 
     p_->stop_flag.store(false, std::memory_order_relaxed);
@@ -2339,11 +2799,11 @@ void PeerExpertTier::lm_head_decode(const float* reduced_d0, float* logits_d0, v
 
 bool PeerExpertTier::lm_head_prefill(const float* reduced_d0, float* logits_d0, int logits_rows, void* stream0) const {
     if (!p_->lm_tp_active || logits_rows <= 0) return false;
-    p_->prefill_busy.store(true, std::memory_order_release);
+    p_->enter_prefill();
     p_->sync_decode_if_dirty();
     const bool multi = logits_rows > 1;
     if (!p_->ensure_lm_prefill_buffers(multi)) {
-        p_->prefill_busy.store(false, std::memory_order_release);
+        p_->leave_prefill();
         return false;
     }
     const bool async_ev = peer_async_sync_enabled();
@@ -2397,7 +2857,7 @@ bool PeerExpertTier::lm_head_prefill(const float* reduced_d0, float* logits_d0, 
                 p_->d0_pf_lm_tmp1, logits_d0 + static_cast<std::size_t>(r0) * p_->vocab, b, p_->vocab1, p_->vocab, p_->vocab0);
         }
     }
-    p_->prefill_busy.store(false, std::memory_order_release);
+    p_->leave_prefill();
     return ok;
 }
 
@@ -2431,10 +2891,10 @@ bool PeerExpertTier::attn_gate_prefill_begin(int block, const float* reduced_d0,
                                              int n_tok, void* stream0) const {
     if (!p_->attn_tp_active || block < 0 || block >= p_->n_blocks || n_tok <= 0) return false;
     const auto& ab = p_->attn_blocks[block];
-    p_->prefill_busy.store(true, std::memory_order_release);
+    p_->enter_prefill();
     p_->sync_decode_if_dirty();
     if (!p_->ensure_attn_prefill_buffers(n_tok)) {
-        p_->prefill_busy.store(false, std::memory_order_release);
+        p_->leave_prefill();
         return false;
     }
     const bool use_gemm = (n_tok > gemm_t()) && (p_->d1_dense_gemm != nullptr) && !mat_decode_equivalent();
@@ -2442,25 +2902,38 @@ bool PeerExpertTier::attn_gate_prefill_begin(int block, const float* reduced_d0,
     const std::size_t half0_b = static_cast<std::size_t>(n_tok) * ab.half0 * (use_gemm ? sizeof(uint16_t) : sizeof(float));
     const bool async_ev = peer_async_sync_enabled();
     auto st0 = static_cast<cudaStream_t>(stream0);
-    const std::size_t red_f32_b = static_cast<std::size_t>(n_tok) * p_->n_embd * sizeof(float);
-    if (cudaMemcpyAsync(p_->h_pf_reduced, reduced_d0, use_gemm ? red_f32_b : red_b, cudaMemcpyDeviceToHost, st0) != cudaSuccess ||
-        cudaEventRecord(p_->primary_attn_d2h_done, st0) != cudaSuccess ||
+    const long long ne_red = static_cast<long long>(n_tok) * p_->n_embd;
+    if (use_gemm) {
+        peer_to_f16_k<<<grid_256(ne_red), 256, 0, st0>>>(
+            reduced_d0, reinterpret_cast<__half*>(p_->d0_pf_f16), ne_red);
+    }
+    const bool use_d0_dma = async_ev && use_gemm &&
+                            p_->d0_attn_dma_stream != nullptr && p_->d0_pf_gate0 != nullptr &&
+                            p_->d0_pf_wo_in_tmp != nullptr && p_->d0_pf_wo_out != nullptr;
+    const void* d0_src = use_gemm ? static_cast<const void*>(p_->d0_pf_f16) : static_cast<const void*>(reduced_d0);
+    cudaStream_t ag_d2h_st = use_d0_dma ? p_->d0_attn_dma_stream : st0;
+    if (use_d0_dma &&
+        (cudaEventRecord(p_->d0_attn_f16_ready, st0) != cudaSuccess ||
+         cudaStreamWaitEvent(p_->d0_attn_dma_stream, p_->d0_attn_f16_ready, 0) != cudaSuccess)) {
+        p_->leave_prefill();
+        return false;
+    }
+    if (cudaMemcpyAsync(p_->h_pf_reduced, d0_src, red_b, cudaMemcpyDeviceToHost, ag_d2h_st) != cudaSuccess ||
+        cudaEventRecord(p_->primary_attn_d2h_done, ag_d2h_st) != cudaSuccess ||
         (!async_ev && cudaEventSynchronize(p_->primary_attn_d2h_done) != cudaSuccess)) {
-        p_->prefill_busy.store(false, std::memory_order_release);
+        p_->leave_prefill();
         return false;
     }
     bool ok = true;
     {
         ScopedDev dg(p_->peer_dev);
+        void* d1_dst = use_gemm ? static_cast<void*>(p_->d1_pf_f16) : static_cast<void*>(p_->d1_pf_reduced);
         if ((async_ev && cudaStreamWaitEvent(p_->prefill_stream, p_->primary_attn_d2h_done, 0) != cudaSuccess) ||
-            cudaMemcpyAsync(p_->d1_pf_reduced, p_->h_pf_reduced, red_f32_b, cudaMemcpyHostToDevice, p_->prefill_stream) != cudaSuccess) {
+            cudaMemcpyAsync(d1_dst, p_->h_pf_reduced, red_b, cudaMemcpyHostToDevice, p_->prefill_stream) != cudaSuccess) {
             ok = false;
         }
         if (ok) {
             if (use_gemm) {
-                const long long ne = static_cast<long long>(n_tok) * p_->n_embd;
-                peer_to_f16_k<<<grid_256(ne), 256, 0, p_->prefill_stream>>>(
-                    p_->d1_pf_reduced, reinterpret_cast<__half*>(p_->d1_pf_f16), ne);
                 if (!p_->d1_dense_gemm->native(p_->d1_pf_f16, ab.gate_type, ab.d1_gate, p_->d1_pf_gate,
                                                n_tok, ab.attn_width, p_->n_embd)) {
                     ok = false;
@@ -2486,14 +2959,22 @@ bool PeerExpertTier::attn_gate_prefill_begin(int block, const float* reduced_d0,
             }
         }
     }
-    if (!ok) p_->prefill_busy.store(false, std::memory_order_release);
+    // Pre-stage gate0 (18 MiB) back into GPU 0 HBM asynchronously during mla_tc_kernel (~5ms free window)!
+    if (ok && use_d0_dma) {
+        if (cudaStreamWaitEvent(p_->d0_attn_dma_stream, p_->pf_gate_done, 0) != cudaSuccess ||
+            cudaMemcpyAsync(p_->d0_pf_gate0, p_->h_pf_gate0, half0_b, cudaMemcpyHostToDevice, p_->d0_attn_dma_stream) != cudaSuccess ||
+            cudaEventRecord(p_->d0_gate0_ready, p_->d0_attn_dma_stream) != cudaSuccess) {
+            ok = false;
+        }
+    }
+    if (!ok) p_->leave_prefill();
     return ok;
 }
 
 bool PeerExpertTier::attn_wo_prefill(int block, float* kqv_d0, const float* pan_d0, int n_tok, float rms_eps,
                                      float* attn_out_d0, void* o_sc_d0, MatCtx* mc, void* stream0) const {
     if (!p_->attn_tp_active || block < 0 || block >= p_->n_blocks || n_tok <= 0) {
-        p_->prefill_busy.store(false, std::memory_order_release);
+        p_->leave_prefill();
         return false;
     }
     const auto& ab = p_->attn_blocks[block];
@@ -2517,19 +2998,32 @@ bool PeerExpertTier::attn_wo_prefill(int block, float* kqv_d0, const float* pan_
     const std::size_t h0_xfer = use_gemm ? (h0_elems * sizeof(uint16_t)) : h0_b;
     const std::size_t h1_xfer = use_gemm ? (h1_elems * sizeof(uint16_t)) : h1_b;
 
-    // 1. Extract kqv[:, half0..full) -> buf_b (FP16 when use_gemm: -50% PCIe bytes!) -> D2H -> kick GPU 1 wo1!
+    const bool async_ev = peer_async_sync_enabled();
+    const bool use_d0_dma = async_ev && use_gemm &&
+                            p_->d0_attn_dma_stream != nullptr && p_->d0_pf_gate0 != nullptr &&
+                            p_->d0_pf_wo_in_tmp != nullptr && p_->d0_pf_wo_out != nullptr;
+
+    // 1. Extract kqv[:, half0..full) -> dedicated d0_pf_wo_in_tmp (or buf_b) -> async D2H on d0_attn_dma_stream!
     if (use_gemm) {
+        void* wi_dst = use_d0_dma ? p_->d0_pf_wo_in_tmp : static_cast<void*>(buf_b);
         peer_extract_half_bf16_k<<<grid_256(static_cast<long long>(h1_elems)), 256, 0, st0>>>(
-            kqv_d0, reinterpret_cast<__nv_bfloat16*>(buf_b), n_tok, ab.attn_width, ab.half0, ab.half1);
+            kqv_d0, reinterpret_cast<__nv_bfloat16*>(wi_dst), n_tok, ab.attn_width, ab.half0, ab.half1);
     } else {
         peer_extract_half_k<<<grid_256(static_cast<long long>(h1_elems)), 256, 0, st0>>>(
             kqv_d0, buf_b, n_tok, ab.attn_width, ab.half0, ab.half1);
     }
-    const bool async_ev = peer_async_sync_enabled();
-    if (cudaMemcpyAsync(p_->h_pf_wo_in, buf_b, h1_xfer, cudaMemcpyDeviceToHost, st0) != cudaSuccess ||
-        cudaEventRecord(p_->primary_wo_d2h_done, st0) != cudaSuccess ||
-        (!async_ev && cudaEventSynchronize(p_->primary_wo_d2h_done) != cudaSuccess)) {
-        p_->prefill_busy.store(false, std::memory_order_release);
+    if (use_d0_dma) {
+        if (cudaEventRecord(p_->d0_wo_in_ready, st0) != cudaSuccess ||
+            cudaStreamWaitEvent(p_->d0_attn_dma_stream, p_->d0_wo_in_ready, 0) != cudaSuccess ||
+            cudaMemcpyAsync(p_->h_pf_wo_in, p_->d0_pf_wo_in_tmp, h1_xfer, cudaMemcpyDeviceToHost, p_->d0_attn_dma_stream) != cudaSuccess ||
+            cudaEventRecord(p_->primary_wo_d2h_done, p_->d0_attn_dma_stream) != cudaSuccess) {
+            p_->leave_prefill();
+            return false;
+        }
+    } else if (cudaMemcpyAsync(p_->h_pf_wo_in, buf_b, h1_xfer, cudaMemcpyDeviceToHost, st0) != cudaSuccess ||
+               cudaEventRecord(p_->primary_wo_d2h_done, st0) != cudaSuccess ||
+               (!async_ev && cudaEventSynchronize(p_->primary_wo_d2h_done) != cudaSuccess)) {
+        p_->leave_prefill();
         return false;
     }
 
@@ -2565,25 +3059,37 @@ bool PeerExpertTier::attn_wo_prefill(int block, float* kqv_d0, const float* pan_
         }
         if (ok && !async_ev && cudaEventSynchronize(p_->pf_gate_done) != cudaSuccess) ok = false;
     }
-    if (ok && async_ev && cudaStreamWaitEvent(st0, p_->pf_gate_done, 0) != cudaSuccess) ok = false;
+    if (ok && use_d0_dma) {
+        // Queue wo_out H2D on d0_attn_dma_stream right away (overlaps with GPU 0 wo0 GEMM!)
+        if (cudaStreamWaitEvent(p_->d0_attn_dma_stream, p_->pf_wo_done, 0) != cudaSuccess ||
+            cudaMemcpyAsync(p_->d0_pf_wo_out, p_->h_pf_wo_out, out_b, cudaMemcpyHostToDevice, p_->d0_attn_dma_stream) != cudaSuccess ||
+            cudaEventRecord(p_->d0_wo_out_ready, p_->d0_attn_dma_stream) != cudaSuccess) {
+            ok = false;
+        }
+        // gate0 was ALREADY pre-staged into d0_pf_gate0 during mla_tc_kernel (~5ms ago)!
+        if (ok && cudaStreamWaitEvent(st0, p_->d0_gate0_ready, 0) != cudaSuccess) ok = false;
+    } else if (ok && async_ev) {
+        if (cudaStreamWaitEvent(st0, p_->pf_gate_done, 0) != cudaSuccess) ok = false;
+    }
     if (!ok) {
-        p_->prefill_busy.store(false, std::memory_order_release);
+        p_->leave_prefill();
         return false;
     }
 
-    // 2. GPU 0 runs wo0 (9/16) IN PARALLEL with GPU 1 wo1 (7/16)!
-    // On st0, D2H(buf_b -> h_pf_wo_in) completes in stream order before H2D(h_pf_gate0 -> buf_b)!
-    // Check: buf_b has size h1_b = 7/16 * full_b * 4, whereas h0_xfer = 9/16 * full_b * 2 = 4.5/16 * full_b * 4 < h1_b!
-    if (use_gemm) {
+    // 2. GPU 0 runs wo0 (9/16) IN PARALLEL with GPU 0 D2H(wo_in) + GPU 1 wo1 (7/16) + GPU 0 H2D(wo_out)!
+    if (use_d0_dma) {
+        peer_extract_sigmoid_half0_bf16_k<<<grid_256(static_cast<long long>(h0_elems)), 256, 0, st0>>>(
+            kqv_d0, reinterpret_cast<const __nv_bfloat16*>(p_->d0_pf_gate0), buf_a, n_tok, ab.attn_width, ab.half0);
+    } else if (use_gemm) {
         if (cudaMemcpyAsync(buf_b, p_->h_pf_gate0, h0_xfer, cudaMemcpyHostToDevice, st0) != cudaSuccess) {
-            p_->prefill_busy.store(false, std::memory_order_release);
+            p_->leave_prefill();
             return false;
         }
         peer_extract_sigmoid_half0_bf16_k<<<grid_256(static_cast<long long>(h0_elems)), 256, 0, st0>>>(
             kqv_d0, reinterpret_cast<const __nv_bfloat16*>(buf_b), buf_a, n_tok, ab.attn_width, ab.half0);
     } else {
         if (cudaMemcpyAsync(buf_a, p_->h_pf_gate0, h0_b, cudaMemcpyHostToDevice, st0) != cudaSuccess) {
-            p_->prefill_busy.store(false, std::memory_order_release);
+            p_->leave_prefill();
             return false;
         }
         peer_extract_sigmoid_half0_k<<<grid_256(static_cast<long long>(h0_elems)), 256, 0, st0>>>(
@@ -2593,21 +3099,260 @@ bool PeerExpertTier::attn_wo_prefill(int block, float* kqv_d0, const float* pan_
     mat_apply(kqv0, ab.wo_type, ab.d0_wo0, attn_out_d0, ab.half0, p_->n_embd, n_tok, stream0, kSiteWO);
 
     // 3. Join GPU 1 wo1 result and apply post_attention_norm
-    if (async_ev) {
-        if (cudaStreamWaitEvent(st0, p_->pf_wo_done, 0) != cudaSuccess) ok = false;
+    if (use_d0_dma) {
+        if (cudaStreamWaitEvent(st0, p_->d0_wo_out_ready, 0) != cudaSuccess) ok = false;
+        if (ok) {
+            peer_add_inplace_k<<<grid_256(static_cast<long long>(n_tok) * p_->n_embd), 256, 0, st0>>>(
+                attn_out_d0, p_->d0_pf_wo_out, static_cast<long long>(n_tok) * p_->n_embd);
+        }
     } else {
-        ScopedDev dg(p_->peer_dev);
-        if (cudaEventSynchronize(p_->pf_wo_done) != cudaSuccess) ok = false;
+        if (async_ev) {
+            if (cudaStreamWaitEvent(st0, p_->pf_wo_done, 0) != cudaSuccess) ok = false;
+        } else {
+            ScopedDev dg(p_->peer_dev);
+            if (cudaEventSynchronize(p_->pf_wo_done) != cudaSuccess) ok = false;
+        }
+        if (ok && cudaMemcpyAsync(buf_a, p_->h_pf_wo_out, out_b, cudaMemcpyHostToDevice, st0) != cudaSuccess) ok = false;
+        if (ok) {
+            peer_add_inplace_k<<<grid_256(static_cast<long long>(n_tok) * p_->n_embd), 256, 0, st0>>>(
+                attn_out_d0, buf_a, static_cast<long long>(n_tok) * p_->n_embd);
+        }
     }
-    if (ok && cudaMemcpyAsync(buf_a, p_->h_pf_wo_out, out_b, cudaMemcpyHostToDevice, st0) != cudaSuccess) ok = false;
-    if (ok) {
-        peer_add_inplace_k<<<grid_256(static_cast<long long>(n_tok) * p_->n_embd), 256, 0, st0>>>(
-            attn_out_d0, buf_a, static_cast<long long>(n_tok) * p_->n_embd);
-        if (pan_d0 != nullptr)
-            own::rms_norm_weighted_wide(attn_out_d0, pan_d0, n_tok, p_->n_embd, rms_eps, stream0);
-    }
-    p_->prefill_busy.store(false, std::memory_order_release);
+    if (ok && pan_d0 != nullptr)
+        own::rms_norm_weighted_wide(attn_out_d0, pan_d0, n_tok, p_->n_embd, rms_eps, stream0);
+    p_->leave_prefill();
     return ok;
+}
+
+bool PeerExpertTier::prefill_moe_begin(int block, const float* routed_in_d0, const int32_t* ids_d0,
+                                       const float* rw_d0, int n_tok, void* stream0) const {
+    return Impl::prefill_begin_cb(p_.get(), block, routed_in_d0, ids_d0, rw_d0, n_tok, stream0);
+}
+
+bool PeerExpertTier::prefill_moe_end(float* latent_d0, int n_tok, void* stream0) const {
+    return Impl::prefill_end_cb(p_.get(), latent_d0, n_tok, stream0);
+}
+
+bool PeerExpertTier::can_overlap_moe_attn() const noexcept {
+    return p_ != nullptr && !p_->d1_pf_aliased_mmq && p_->moe_prefill_stream != nullptr;
+}
+
+bool PeerExpertTier::begin_prefill_borrow(int super_tok) {
+    if (!p_ || !active() || p_->layers.size() < 4 || super_tok <= 0) return false;
+    p_->wait_restore_impl();
+    p_->sync_decode_if_dirty();
+    const int cap = std::max(super_tok, 1024);
+    const std::size_t full_mmq_b = latent_moe_mmq_scratch_bytes(
+        p_->expert_dim, p_->expert_ff, p_->n_expert, p_->top_k, cap, 0);
+    if (full_mmq_b == 0 || p_->layers.back().slot_bytes < full_mmq_b) return false;
+    if (!p_->ensure_stream_hw()) return false;
+    if (p_->borrowed_scratch_active) {
+        p_->wait_moe_submit_all();
+        p_->join_stream_thread();
+        if (!p_->stream_ok.load(std::memory_order_acquire)) return false;
+        ScopedDev dg(p_->peer_dev);
+        if (p_->moe_prefill_stream && cudaStreamSynchronize(p_->moe_prefill_stream) != cudaSuccess) return false;
+        if (p_->stream_copy_stream && cudaStreamSynchronize(p_->stream_copy_stream) != cudaSuccess) return false;
+    }
+    if (!p_->borrowed_prefill_held) {
+        p_->enter_prefill();
+        p_->borrowed_prefill_held = true;
+    }
+    p_->borrowed_scratch_active = true;
+    p_->borrowed_dirty[2] = true;
+    p_->stream_slot_done_rec[0] = false;
+    p_->stream_slot_done_rec[1] = false;
+    if (!p_->borrowed_dirty[0]) p_->stream_block[0] = p_->layers[p_->layers.size() - 3].block;
+    if (!p_->borrowed_dirty[1]) p_->stream_block[1] = p_->layers[p_->layers.size() - 2].block;
+    // Force re-bind of prefill buffers using the borrowed L17 slot if not already bound at >= cap.
+    if (!p_->d_pf_mmq_borrowed || p_->prefill_cap_tok < cap) {
+        p_->prefill_cap_tok = 0;
+        if (!p_->ensure_prefill_buffers(cap)) {
+            p_->borrowed_scratch_active = false;
+            return false;
+        }
+    }
+    return true;
+}
+
+bool PeerExpertTier::has_borrowed_scratch() const noexcept {
+    return p_ != nullptr && p_->borrowed_scratch_active && p_->d_pf_mmq_borrowed;
+}
+
+bool PeerExpertTier::has_borrowed_dirty() const noexcept {
+    return p_ != nullptr && (p_->borrowed_dirty[0] || p_->borrowed_dirty[1] || p_->borrowed_dirty[2] || p_->restore_in_flight);
+}
+
+bool PeerExpertTier::is_stream_slot_dirty(int slot_idx) const noexcept {
+    return p_ != nullptr && slot_idx >= 0 && slot_idx <= 1 && p_->borrowed_dirty[slot_idx];
+}
+
+int PeerExpertTier::borrowed_scratch_block() const noexcept {
+    if (!has_borrowed_scratch() || p_->layers.size() < 4) return -1;
+    return p_->layers.back().block;
+}
+
+int PeerExpertTier::borrowed_stream_slot_block(int slot_idx) const noexcept {
+    if (!has_borrowed_scratch() || p_->layers.size() < 4 || slot_idx < 0 || slot_idx > 1) return -1;
+    return p_->layers[p_->layers.size() - 3 + static_cast<std::size_t>(slot_idx)].block;
+}
+
+bool PeerExpertTier::can_stream_borrowed_layer(int slot_idx, std::size_t total_bytes) const noexcept {
+    if (!has_borrowed_scratch() || p_->layers.size() < 4 || slot_idx < 0 || slot_idx > 1) return false;
+    return total_bytes <= p_->layers[p_->layers.size() - 3 + static_cast<std::size_t>(slot_idx)].slot_bytes;
+}
+
+bool PeerExpertTier::prefetch_borrowed_layer(int slot_idx, int block,
+                                             uint64_t gate_off, std::size_t gate_per, int gate_type,
+                                             uint64_t up_off, std::size_t up_per, int up_type,
+                                             uint64_t down_off, std::size_t down_per, int down_type,
+                                             const BorrowedHostSource& src) {
+    if (!has_borrowed_scratch() || slot_idx < 0 || slot_idx > 1 || p_->layers.size() < 4) return false;
+    const std::size_t gb = gate_per * static_cast<std::size_t>(p_->n_expert);
+    const std::size_t ub = up_per * static_cast<std::size_t>(p_->n_expert);
+    const std::size_t db = down_per * static_cast<std::size_t>(p_->n_expert);
+    const std::size_t need = align256(gb) + align256(ub) + align256(db);
+    auto& slot_ls = p_->layers[p_->layers.size() - 3 + static_cast<std::size_t>(slot_idx)];
+    if (need > slot_ls.slot_bytes) return false;
+
+    p_->join_stream_thread();
+    if (!p_->stream_ok.load(std::memory_order_acquire)) return false;
+
+    char* base = static_cast<char*>(slot_ls.d_gate);
+    void* dst_g = base;
+    void* dst_u = base + align256(gb);
+    void* dst_d = base + align256(gb) + align256(ub);
+
+    p_->stream_grp[slot_idx].gate = dst_g; p_->stream_grp[slot_idx].gate_stride = gate_per;
+    p_->stream_grp[slot_idx].up   = dst_u; p_->stream_grp[slot_idx].up_stride   = up_per;
+    p_->stream_grp[slot_idx].down = dst_d; p_->stream_grp[slot_idx].down_stride = down_per;
+    p_->stream_grp[slot_idx].index = nullptr;
+    p_->stream_types[slot_idx][0] = gate_type;
+    p_->stream_types[slot_idx][1] = up_type;
+    p_->stream_types[slot_idx][2] = down_type;
+    p_->stream_block[slot_idx] = block;
+    p_->borrowed_dirty[slot_idx] = true;
+
+    const bool wait_done = p_->stream_slot_done_rec[slot_idx];
+    std::lock_guard<std::mutex> slk(p_->stream_mtx);
+    p_->stream_thread_slot = slot_idx;
+    Impl* self = p_.get();
+    p_->stream_thread = std::thread([self, slot_idx, dst_g, dst_u, dst_d,
+                                     gate_off, gb, up_off, ub, down_off, db,
+                                     wait_done, src]() {
+        cudaSetDevice(self->peer_dev);
+        if (wait_done && cudaStreamWaitEvent(self->stream_copy_stream, self->stream_slot_done_ev[slot_idx], 0) != cudaSuccess) {
+            self->stream_ok.store(false, std::memory_order_release);
+            return;
+        }
+        int bi = 0;
+        bool in_fl[2] = {false, false};
+        bool ok = self->copy_host_blob_to_peer(dst_g, gate_off, gb, src, bi, in_fl) &&
+                  self->copy_host_blob_to_peer(dst_u, up_off, ub, src, bi, in_fl) &&
+                  self->copy_host_blob_to_peer(dst_d, down_off, db, src, bi, in_fl);
+        if (ok && cudaEventRecord(self->stream_ready_ev[slot_idx], self->stream_copy_stream) != cudaSuccess) ok = false;
+        for (int i = 0; i < 2; ++i) {
+            if (in_fl[i] && cudaEventSynchronize(self->stream_pin_ev[i]) != cudaSuccess) ok = false;
+        }
+        if (!ok) self->stream_ok.store(false, std::memory_order_release);
+    });
+    return true;
+}
+
+bool PeerExpertTier::prefill_moe_borrowed_begin(int slot_idx, const float* routed_in_d0, const int32_t* ids_d0,
+                                                const float* rw_d0, int n_tok, void* stream0) const {
+    if (!p_ || !has_borrowed_scratch() || slot_idx < 0 || slot_idx > 1) return false;
+    if (!peer_async_sync_enabled()) {
+        std::lock_guard<std::mutex> slk(p_->stream_mtx);
+        if (p_->stream_thread_slot == slot_idx) {
+            if (p_->stream_thread.joinable()) p_->stream_thread.join();
+            p_->stream_thread_slot = -1;
+        }
+    }
+    if (!p_->stream_ok.load(std::memory_order_acquire)) return false;
+    return p_->prefill_moe_launch_group(
+        p_->stream_grp[slot_idx],
+        p_->stream_types[slot_idx][0], p_->stream_types[slot_idx][1], p_->stream_types[slot_idx][2],
+        slot_idx, true,
+        routed_in_d0, ids_d0, rw_d0, n_tok, stream0);
+}
+
+bool PeerExpertTier::restore_borrowed_layers_async(const BorrowedHostSource& src) {
+    if (!p_ || !has_borrowed_dirty()) return true;
+    if (p_->restore_in_flight) return true;
+    p_->wait_moe_submit_all();
+    p_->join_stream_thread();
+    if (!p_->stream_ok.load(std::memory_order_acquire)) return false;
+    if (p_->layers.size() < 4 || !p_->ensure_stream_hw()) return false;
+
+    // Detach borrowed MMQ scratch pointer BEFORE overwriting layers[N-1] back to its decode weights!
+    if (p_->d_pf_mmq_borrowed) {
+        p_->d_pf_mmq_scratch = nullptr;
+        p_->d_pf_mmq_bytes = 0;
+        p_->d_pf_mmq_borrowed = false;
+        p_->prefill_cap_tok = 0;
+    }
+    p_->borrowed_scratch_active = false;
+
+    struct RestoreItem {
+        void *d_gate, *d_up, *d_down;
+        uint64_t gate_off, up_off, down_off;
+        std::size_t gb, ub, db;
+    };
+    std::vector<RestoreItem> items;
+    const std::size_t base_idx = p_->layers.size() - 3;
+    for (int k = 0; k < 3; ++k) {
+        if (!p_->borrowed_dirty[k]) continue;
+        const auto& ls = p_->layers[base_idx + static_cast<std::size_t>(k)];
+        items.push_back({
+            ls.d_gate, ls.d_up, ls.d_down,
+            ls.gate_off, ls.up_off, ls.down_off,
+            ls.gate_per * static_cast<std::size_t>(p_->n_expert),
+            ls.up_per * static_cast<std::size_t>(p_->n_expert),
+            ls.down_per * static_cast<std::size_t>(p_->n_expert)
+        });
+    }
+    if (items.empty()) {
+        if (p_->borrowed_prefill_held) {
+            p_->borrowed_prefill_held = false;
+            p_->leave_prefill();
+        }
+        return true;
+    }
+    const bool wait_pf = p_->pf_ever_ran;
+    const int last_evi = p_->pf_last_done_slot;
+    p_->restore_in_flight = true;
+    p_->stream_thread_slot = 2;
+    Impl* self = p_.get();
+    p_->stream_thread = std::thread([self, items = std::move(items), wait_pf, last_evi, src]() {
+        cudaSetDevice(self->peer_dev);
+        if (wait_pf && self->prefill_done[last_evi] &&
+            cudaStreamWaitEvent(self->stream_copy_stream, self->prefill_done[last_evi], 0) != cudaSuccess) {
+            self->stream_ok.store(false, std::memory_order_release);
+            return;
+        }
+        int bi = 0;
+        bool in_fl[2] = {false, false};
+        bool ok = true;
+        for (const auto& it : items) {
+            if (!self->copy_host_blob_to_peer(it.d_gate, it.gate_off, it.gb, src, bi, in_fl) ||
+                !self->copy_host_blob_to_peer(it.d_up, it.up_off, it.ub, src, bi, in_fl) ||
+                !self->copy_host_blob_to_peer(it.d_down, it.down_off, it.db, src, bi, in_fl)) {
+                ok = false;
+                break;
+            }
+        }
+        for (int i = 0; i < 2; ++i) {
+            if (in_fl[i] && cudaEventSynchronize(self->stream_pin_ev[i]) != cudaSuccess) ok = false;
+        }
+        if (!ok) self->stream_ok.store(false, std::memory_order_release);
+    });
+    return true;
+}
+
+bool PeerExpertTier::wait_restore_borrowed_layers() {
+    if (!p_) return true;
+    return p_->wait_restore_impl();
 }
 
 void PeerExpertTier::report_stats() const {
