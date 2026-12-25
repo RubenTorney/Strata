@@ -332,6 +332,8 @@ struct LayerMajorCall {
                 return false;
             if (!bank_done[b] && cudaEventCreateWithFlags(&bank_done[b], cudaEventDisableTiming) != cudaSuccess)
                 return false;
+            if (!slot_done_ev[b] && cudaEventCreateWithFlags(&slot_done_ev[b], cudaEventDisableTiming) != cudaSuccess)
+                return false;
         }
         return true;
     }
@@ -405,6 +407,10 @@ struct LayerMajorCall {
             if (cudaEventRecord(bank_done[active_bank], compute_stream) == cudaSuccess)
                 bank_done_set[active_bank] = true;
         }
+        if (loaded == il && !stream_experts && compute_stream != nullptr && slot_done_ev[active_slot] != nullptr) {
+            if (cudaEventRecord(slot_done_ev[active_slot], compute_stream) == cudaSuccess)
+                slot_done_rec[active_slot] = true;
+        }
     }
     void release_weights() {
         join_prefetch();
@@ -419,6 +425,7 @@ struct LayerMajorCall {
         weight_capacity[0] = weight_capacity[1] = 0;
         bank_layer[0] = bank_layer[1] = -1;
         bank_done_set[0] = bank_done_set[1] = false;
+        slot_done_rec[0] = slot_done_rec[1] = false;
         prefetched_layer = -1;
         loaded = -1;
         ping_pong = false;
@@ -5186,6 +5193,16 @@ static bool cancel_prefill_restore(const Geometry& g, const ForwardOptions& opt,
     return true;
 }
 
+__global__ void fill_chunk_pos_meta_k(int32_t* __restrict__ d_pos, int32_t* __restrict__ d_len,
+                                      int32_t base_pos, int32_t cache_len, int32_t nt) {
+    const int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (i < nt) d_pos[i] = base_pos + i;
+    if (d_len != nullptr && blockIdx.x == 0 && threadIdx.x == 0) {
+        d_len[0] = cache_len;
+        d_len[1] = cache_len + nt;
+    }
+}
+
 // Wave 10 Stage 10B: Superchunk-wide (e.g. 4096-tok) 0-ULP bit-exact MoE helpers.
 bool lm_carve_gpu0_mmq_scratch(Scratch& sc_pool, void*& out_ptr, std::size_t& out_bytes) {
     out_ptr = nullptr;
@@ -6653,21 +6670,23 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
     std::vector<int32_t> pos((std::size_t) nt);
     for (int i = 0; i < nt; ++i) pos[(std::size_t) i] = base_pos + i;
     S d_pos = sc_pool.get(Scratch::kPos, (std::size_t) nt * 4);
-    if (wk.pos_pin_cap < nt) {
-        if (wk.pos_pin != nullptr) { cudaFreeHost(wk.pos_pin); wk.pos_pin = nullptr; wk.pos_pin_cap = 0; }
-        const int want = std::max(nt, 512);
-        if (cudaHostAlloc((void**) &wk.pos_pin, (std::size_t) want * sizeof(int32_t),
-                          strata::hy4_flash::own::host_alloc_flags(cudaHostAllocDefault)) == cudaSuccess) {
-            wk.pos_pin_cap = want;
-        } else {
-            cudaGetLastError();
+    if (g_layer_major == nullptr) {
+        if (wk.pos_pin_cap < nt) {
+            if (wk.pos_pin != nullptr) { cudaFreeHost(wk.pos_pin); wk.pos_pin = nullptr; wk.pos_pin_cap = 0; }
+            const int want = std::max(nt, 512);
+            if (cudaHostAlloc((void**) &wk.pos_pin, (std::size_t) want * sizeof(int32_t),
+                              strata::hy4_flash::own::host_alloc_flags(cudaHostAllocDefault)) == cudaSuccess) {
+                wk.pos_pin_cap = want;
+            } else {
+                cudaGetLastError();
+            }
         }
-    }
-    if (wk.pos_pin != nullptr) {
-        std::memcpy(wk.pos_pin, pos.data(), pos.size() * 4);
-        cudaMemcpyAsync(d_pos.p, wk.pos_pin, pos.size() * 4, cudaMemcpyHostToDevice, stream);
-    } else {
-        cudaMemcpy(d_pos.p, pos.data(), pos.size() * 4, cudaMemcpyHostToDevice);
+        if (wk.pos_pin != nullptr) {
+            std::memcpy(wk.pos_pin, pos.data(), pos.size() * 4);
+            cudaMemcpyAsync(d_pos.p, wk.pos_pin, pos.size() * 4, cudaMemcpyHostToDevice, stream);
+        } else {
+            cudaMemcpy(d_pos.p, pos.data(), pos.size() * 4, cudaMemcpyHostToDevice);
+        }
     }
 
     // Cached positions are absolute. Initialize the position table once to capacity.
@@ -6691,19 +6710,30 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         // keys there now are. On the device so a captured graph can read them instead of baking them.
         const int32_t meta[2] = {(int32_t) opt.cache->len, (int32_t) (opt.cache->len + nt)};
         d_len = sc_pool.get(Scratch::kLen, 2 * sizeof(int32_t));
-        if (wk.meta_pin == nullptr) {
-            if (cudaHostAlloc((void**) &wk.meta_pin, 2 * sizeof(int32_t),
-                              strata::hy4_flash::own::host_alloc_flags(cudaHostAllocDefault)) != cudaSuccess) {
-                cudaGetLastError();
-                wk.meta_pin = nullptr;
+        if (g_layer_major == nullptr) {
+            if (wk.meta_pin == nullptr) {
+                if (cudaHostAlloc((void**) &wk.meta_pin, 2 * sizeof(int32_t),
+                                  strata::hy4_flash::own::host_alloc_flags(cudaHostAllocDefault)) != cudaSuccess) {
+                    cudaGetLastError();
+                    wk.meta_pin = nullptr;
+                }
+            }
+            if (wk.meta_pin != nullptr) {
+                wk.meta_pin[0] = meta[0];
+                wk.meta_pin[1] = meta[1];
+                cudaMemcpyAsync(d_len.p, wk.meta_pin, sizeof meta, cudaMemcpyHostToDevice, stream);
+            } else {
+                cudaMemcpy(d_len.p, meta, sizeof meta, cudaMemcpyHostToDevice);
             }
         }
-        if (wk.meta_pin != nullptr) {
-            wk.meta_pin[0] = meta[0];
-            wk.meta_pin[1] = meta[1];
-            cudaMemcpyAsync(d_len.p, wk.meta_pin, sizeof meta, cudaMemcpyHostToDevice, stream);
-        } else {
-            cudaMemcpy(d_len.p, meta, sizeof meta, cudaMemcpyHostToDevice);
+    }
+    if (g_layer_major != nullptr) {
+        fill_chunk_pos_meta_k<<<(unsigned)((nt + 255) / 256), 256, 0, stream>>>(
+            d_pos.as<int32_t>(), opt.cache != nullptr ? d_len.as<int32_t>() : nullptr,
+            (int32_t) base_pos, opt.cache != nullptr ? (int32_t) opt.cache->len : 0, (int32_t) nt);
+        if (cudaGetLastError() != cudaSuccess) {
+            err = "forward_prefill: layer-major position metadata launch failed";
+            return false;
         }
     }
 
@@ -7018,12 +7048,23 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         // no earlier GPU computation in this call has consumed them.
         if(sc_pool.generation!=before){
         d_pos=sc_pool.get(Scratch::kPos,(std::size_t)nt*4);
-        if(cudaMemcpyAsync(d_pos.p,pos.data(),pos.size()*4,cudaMemcpyHostToDevice,stream)!=cudaSuccess){err="prefill borrow: position upload failed";return false;}
         d_kv_pos=sc_pool.get(Scratch::kKvPos,(std::size_t)kv_stride*4);
         if(!res->kv_pos_filled){std::vector<int32_t> kp(kv_stride);for(int i=0;i<kv_stride;++i)kp[i]=i;
             if(cudaMemcpyAsync(d_kv_pos.p,kp.data(),kp.size()*4,cudaMemcpyHostToDevice,stream)!=cudaSuccess){err="prefill borrow: KV positions failed";return false;}res->kv_pos_filled=true;}
-        d_len=sc_pool.get(Scratch::kLen,8);const int32_t meta[2]={base_pos,base_pos+nt};
-        if(cudaMemcpyAsync(d_len.p,meta,8,cudaMemcpyHostToDevice,stream)!=cudaSuccess){err="prefill borrow: metadata upload failed";return false;}
+        d_len=sc_pool.get(Scratch::kLen,8);
+        if (g_layer_major != nullptr) {
+            fill_chunk_pos_meta_k<<<(unsigned)((nt + 255) / 256), 256, 0, stream>>>(
+                d_pos.as<int32_t>(), d_len.as<int32_t>(),
+                (int32_t) base_pos, (int32_t) base_pos, (int32_t) nt);
+            if (cudaGetLastError() != cudaSuccess) {
+                err = "prefill borrow: layer-major position metadata launch failed";
+                return false;
+            }
+        } else {
+            if(cudaMemcpyAsync(d_pos.p,pos.data(),pos.size()*4,cudaMemcpyHostToDevice,stream)!=cudaSuccess){err="prefill borrow: position upload failed";return false;}
+            const int32_t meta[2]={base_pos,base_pos+nt};
+            if(cudaMemcpyAsync(d_len.p,meta,8,cudaMemcpyHostToDevice,stream)!=cudaSuccess){err="prefill borrow: metadata upload failed";return false;}
+        }
         }
     }
     // Allocate only after dense/tier setup and the prefill loan transition. The outer owner
